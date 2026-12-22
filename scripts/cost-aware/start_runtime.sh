@@ -27,7 +27,7 @@ python=${SMOKE_PYTHON:-python}
 mp_port=${SMOKE_MP_PORT:-6555}
 http_port=${SMOKE_MP_HTTP_PORT:-8080}
 chunk=${SMOKE_CHUNK_SIZE:-64}
-export VLLM_USE_V2_MODEL_RUNNER=${VLLM_USE_V2_MODEL_RUNNER:-1}
+export VLLM_USE_V2_MODEL_RUNNER=${VLLM_USE_V2_MODEL_RUNNER:-0}
 if [[ $mode == mp-l2 ]]; then
     SMOKE_CHECK_REDIS=1 bash "$script_dir/check_environment.sh" \
         > "$artifacts/provenance-$mode.json"

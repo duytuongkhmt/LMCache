@@ -18,7 +18,7 @@ import sys
 from collections.abc import Callable
 
 repo = Path(sys.argv[1]).resolve()
-expected = "fef9a37198774da752a54878ca817af5877ecf53"
+expected = "e5872b6ce24b557d1356374b824cf71afd2e8a61"
 connector_path = "lmcache.integration.vllm.lmcache_mp_connector"
 code_paths = ["lmcache", "csrc", "rust", "setup_extensions", "requirements",
               "setup.py", "pyproject.toml", "CMakeLists.txt"]

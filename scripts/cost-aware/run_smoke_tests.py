@@ -17,7 +17,7 @@ import time
 import uuid
 
 
-REVISION = "fef9a37198774da752a54878ca817af5877ecf53"
+REVISION = "e5872b6ce24b557d1356374b824cf71afd2e8a61"
 CONNECTOR = "lmcache.integration.vllm.lmcache_mp_connector"
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 L1_HITS = "lmcache_mp_lookup_hit_l1_tokens_total"
