@@ -87,7 +87,7 @@ def pack_token_ids(
     return words.tobytes()
 
 
-def unpack_token_ids(packed: bytes) -> list[int]:
+def unpack_token_ids(packed: bytes | memoryview) -> list[int]:
     """Unpack a wire buffer back into token ids.
 
     Only callers that genuinely need Python ints should do this; hashing
@@ -116,7 +116,7 @@ def unpack_token_ids(packed: bytes) -> list[int]:
     return words.tolist()
 
 
-def num_packed_tokens(packed: bytes) -> int:
+def num_packed_tokens(packed: bytes | memoryview) -> int:
     """Count the token ids in a wire buffer.
 
     Args:

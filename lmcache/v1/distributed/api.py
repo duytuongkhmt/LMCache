@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     # First Party
     from lmcache.lmcache_native import Bitmap
     from lmcache.v1.common.custom_types import IPCCacheServerKey
+    from lmcache.v1.distributed.cost_aware.integration import CostAwareLookupContext
 
 logger = init_logger(__name__)
 
@@ -691,6 +692,8 @@ class PrefetchTaskSpec:
         held_bytes: L1 bytes the caller's lookup already holds read-locked
             from an earlier leg. They are not counted against this request,
             since they stay locked until it has run.
+        cost_aware_context: Optional server-local lookup inputs for the
+            first prefix plan. Other prefetch callers leave it unset.
 
     Note:
         Every key group holds the same number of keys (``group_size``). The
@@ -709,6 +712,7 @@ class PrefetchTaskSpec:
     allowed_l2_memory_tags: frozenset[MemoryTags] | None = None
     priority: PrefetchPriority = PrefetchPriority.NORMAL
     held_bytes: int = 0
+    cost_aware_context: "CostAwareLookupContext | None" = None
 
     def __post_init__(self) -> None:
         if not self.key_groups:
@@ -792,6 +796,8 @@ class PrefetchResult:
     they are not persisted. Tags name configured L1s for affinity and reporting
     and are the appropriate identity at process boundaries.
     """
+    external_reuse_declined: bool = False
+    """Whether policy explicitly declined external reuse for this attempt."""
     _l1_hit_count: int = field(init=False, repr=False, compare=False)
     _l2_hit_count: int = field(init=False, repr=False, compare=False)
 

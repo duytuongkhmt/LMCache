@@ -54,6 +54,10 @@ class Session:
     prefetch_hit_chunks: int = -1
     prefetch_locked_gids: tuple = ()
     _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
+    _cost_aware_publication: tuple[int, int, int] | None = field(
+        default=None, init=False
+    )
+    _repeated_lookup: bool = field(default=False, init=False)
     extras: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -229,6 +233,8 @@ class Session:
     def begin_lookup(self, key: IPCCacheServerKey) -> None:
         """Record a new lookup and reset the previous lookup's result."""
         with self._lock:
+            self._repeated_lookup = self.lookup_ipc_key is not None
+            self._cost_aware_publication = None
             self.lookup_ipc_key = key
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
@@ -239,17 +245,50 @@ class Session:
         hit_chunks: int,
         locked_gids: tuple[int, ...],
         l1_owners: dict[ObjectKey, int] | None = None,
+        *,
+        cost_aware_publication: tuple[int, int, int] | None = None,
     ) -> None:
         """Record the lock set acquired by the current lookup."""
         with self._lock:
             self.prefetch_hit_chunks = hit_chunks
             self.prefetch_locked_gids = locked_gids
             self._prefetch_owners = dict(l1_owners) if l1_owners is not None else {}
+            if not self._repeated_lookup:
+                self._cost_aware_publication = cost_aware_publication
 
     def get_prefetch_owners(self) -> dict[ObjectKey, int]:
         """Snapshot the L1 owners whose read locks this session's lookup retained."""
         with self._lock:
             return self._prefetch_owners.copy()
+
+    def match_prefetch_publication(
+        self,
+        start: int,
+        end: int,
+        read_owners: dict[ObjectKey, int] | None,
+        keys: list[ObjectKey],
+    ) -> int | None:
+        """Return the unambiguous attempt owning the range and transfer keys.
+
+        With a single L1, the transfer uses the sole arena implicitly.
+        With multiple arenas, the lookup owners must match the transfer snapshot.
+        """
+        with self._lock:
+            if self._cost_aware_publication is None or not keys:
+                return None
+            attempt, published_start, published_end = self._cost_aware_publication
+            if not published_start <= start < end <= published_end:
+                return None
+            if any(
+                key not in self._prefetch_owners
+                or (
+                    read_owners is not None
+                    and self._prefetch_owners[key] != read_owners.get(key)
+                )
+                for key in keys
+            ):
+                return None
+            return attempt
 
 
 class SessionManager:

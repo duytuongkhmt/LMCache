@@ -8,6 +8,18 @@ these events see [METRICS.md](METRICS.md).
 
 ---
 
+## Cost-aware reuse events
+
+| EventType | Metadata keys | Types |
+|---|---|---|
+| `COST_AWARE_DECISION` | `prefetchRequestId`, `startToken`, `endToken`, `lookupStartedNs`, `planReadyNs`, `decisionNs`, `foundTokens`, `selectedTokens` | `int` |
+| | `externalRequestId`, `action`, `reason` | `str` |
+| | `probeStartedNs`, `profileId`, `marginMs`, `avoidedPrefillMs`, `incrementalRetrievalMs` | Nullable `int`, `str`, and `float` values |
+| `COST_AWARE_SETTLED` | `prefetchRequestId`, `payloadLogicalBytes`, `outcome` | `int`, `int`, `str` |
+| | `stagingStartedNs`, `l1ReadyNs` | Optional `int`, emitted for successful L2 staging |
+| `COST_AWARE_PUBLICATION` | `prefetchRequestId`, `publishedTokens`, `boundaryToken`, `l2Tokens` | `int` |
+| `MP_RETRIEVE_END` cost-aware additions | `cost_aware_submit_ns`, `start_token`, `end_token`, `kv_rank`, `cost_aware_attempt`, `cost_aware_completed_ns` | Optional `int`. The CUDA callback supplies completion in the same monotonic clock domain as submit. |
+
 ## BaseL1Manager Events
 
 | EventType | Metadata keys | Types |

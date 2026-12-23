@@ -20,6 +20,7 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerConfig
+from lmcache.v1.distributed.cost_aware.integration import CostAwareRuntime
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
@@ -454,6 +455,7 @@ class MPCacheServerContext:
         session_ttl_seconds: Idle seconds before a request session is reaped.
         requires_global_chunk_size: Whether registrations must use the server
             chunk size for CacheBlend or Coordinator compatibility.
+        cost_aware: Optional process-local evaluator passed to storage.
     """
 
     def __init__(
@@ -466,6 +468,8 @@ class MPCacheServerContext:
         null_block_id: int = 0,
         session_ttl_seconds: float = SessionManager.DEFAULT_SESSION_TTL,
         requires_global_chunk_size: bool = False,
+        *,
+        cost_aware: CostAwareRuntime | None = None,
     ) -> None:
         self._default_chunk_size = chunk_size
         self._null_block_id = null_block_id
@@ -477,7 +481,9 @@ class MPCacheServerContext:
         self.shm_pool_info: ShmPoolInfo = self._compute_shm_pool_info(
             storage_manager_config
         )
-        self._storage_manager = StorageManager(storage_manager_config)
+        self._storage_manager = StorageManager(
+            storage_manager_config, cost_aware=cost_aware
+        )
         self._stores_unfull_chunks = any(
             m.config.tag == UNFULL_CHUNK_L1_TAG
             for m in self._storage_manager.l1_managers()

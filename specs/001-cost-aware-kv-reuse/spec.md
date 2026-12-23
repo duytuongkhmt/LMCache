@@ -109,6 +109,19 @@ Người nghiên cứu chạy lại cùng workload ở ba chế độ **vLLM wit
 2. **Given** có Load, Recompute và fallback trong cùng phiên chạy, **When** phân tích kết quả, **Then** người nghiên cứu đối chiếu được hành động, mã lý do, chi phí dự kiến và outcome. Lượt thử chưa probe có trạng thái hit chưa biết.
 3. **Given** một nhánh không được thực thi hoặc metric không thể thu thập, **When** xuất báo cáo, **Then** ghi không áp dụng hoặc không có mẫu cùng lý do. Giá trị dự kiến và giá trị cấu hình có nhãn riêng.
 
+### User Story 4 - Theo dõi Cost-Aware trên dashboard (Priority: P2)
+
+Người vận hành dùng Vue để xem trạng thái hệ thống, độ trễ, token theo các giai đoạn và quyết định Load/Recompute của từng lượt. Người nghiên cứu mở lại kết quả benchmark để so sánh LMCache OFF, Vanilla và Cost-Aware trên cùng điều kiện.
+
+**Independent Test**: Đối chiếu một trace Load, một trace Recompute, một trace fallback và benchmark đã lưu với raw samples. Giao diện phân biệt dữ liệu đo được, ước lượng, thiếu và giai đoạn bỏ qua.
+
+**Acceptance Scenarios**:
+
+1. Khi nguồn đổi trạng thái hoặc có sample mới, dashboard cập nhật qua SSE và đồng bộ lại sau reconnect. Nguồn lỗi có trạng thái riêng, phần còn hoạt động vẫn cập nhật.
+2. Khi mở request đã trace, người dùng xem riêng từng attempt, transfer và các stage có bằng chứng. Chi tiết gồm lookup/probe/L2 load/GPU restore/prefill, found/selected/published/served tokens, chi phí, action, reason và fallback.
+3. Khi xem benchmark đã lưu, dashboard hiển thị arm thực sự đã chạy, provenance và độ phủ. Run cũ ít hơn ba arm vẫn xem được và arm thiếu có trạng thái tương ứng.
+4. Khi Cost-Aware tắt, dashboard vẫn hiển thị metric hệ thống hiện có. Cache hit/miss hoặc field trống không mang ý nghĩa quyết định Cost-Aware.
+
 ### Edge Cases
 
 - Prompt có 0 external token bổ sung vì miss, nhỏ hơn một chunk đầy đủ hoặc đã được GPU prefix cache đáp ứng. Engine áp dụng quy tắc tính lại token cuối hiện hành khi cần.
@@ -135,6 +148,14 @@ Người nghiên cứu chạy lại cùng workload ở ba chế độ **vLLM wit
 - **FR-010** — Bộ dữ liệu đánh giá PHẢI thu các metric bắt buộc ở bảng bên dưới và chứng minh được nguồn, phạm vi và đơn vị của chúng. Phải tách dữ liệu tìm thấy khỏi dữ liệu đã công bố và số token thực sự tái sử dụng. Giá trị thiếu, giai đoạn không chạy và giá trị 0 phải phân biệt được.
 - **FR-011** — Benchmark PHẢI cho phép tái chạy ba chế độ đối chứng, gồm tải ổn định và ít nhất một ca thay đổi tải hoặc chi phí trong lúc phục vụ. Báo cáo PHẢI ghi revision phần mềm, model và revision, thiết bị, cấu hình APC/cache, workload và seed hoặc lịch gửi, warm-up, trạng thái cache, số lần lặp, đơn vị, phương pháp tổng hợp và overhead riêng của Cost-Aware. Các lựa chọn phần cứng và các biến chung giữa ba chế độ phải giống nhau. Hai chế độ có LMCache dùng cùng trạng thái khởi tạo external cache theo kịch bản.
 - **FR-012** — Kiểm chứng PHẢI theo test-first và gồm unit test cho ước lượng, margin và fallback, cùng integration test cho OFF/ON, miss, full hit, partial hit, L1, L2, APC overlap, nhóm KV thiếu, thiếu metadata, estimator failure và vòng đời tài nguyên. Phạm vi hỗ trợ PHẢI dùng hợp đồng hiện tại. Thay đổi vLLM, connector hoặc giao diện chung cần bằng chứng và phê duyệt theo constitution.
+
+- **FR-013** — Hệ thống PHẢI duy trì danh mục metric cho vLLM, LMCache và Java, gồm endpoint, tên family hoặc field, kiểu, đơn vị, scope, mốc đo, nguồn, cách thu và điều kiện có dữ liệu. Prometheus metric labels dùng tập giá trị hữu hạn, không dùng request ID, attempt ID, transfer key hay trace ID.
+- **FR-014** — Telemetry theo request PHẢI có correlation kiểm chứng được từ Java request ID đến vLLM response ID và engine request ID, lookup attempt và transfer key. Duy trì quan hệ một-nhiều cho retry/transfer, idempotency khi export và trạng thái chưa xác minh nếu thiếu hoặc mâu thuẫn bằng chứng.
+- **FR-015** — Java Backend PHẢI gom aggregate từ endpoint HTTP vLLM/LMCache và đọc telemetry theo lô riêng. Các client dashboard dùng chung kết quả thu. Dùng `UbuntuSshProperties` và `SshRemoteService` cho lifecycle/config runtime WSL2. Scrape metric qua HTTP khi có endpoint phù hợp.
+- **FR-016** — Java PHẢI cung cấp REST và SSE có xác thực cho system metrics và Cost-Aware metrics, lịch sử quyết định và dữ liệu chi tiết theo quyền truy cập. Tái sử dụng API trace, config/runtime và benchmark hiện có khi phù hợp. API PHẢI trả metadata profile đang áp dụng, benchmark results và trạng thái/độ mới từng nguồn.
+- **FR-017** — Vue PHẢI hiển thị TTFT, E2E, lookup, probe, L2 load, GPU restore, prefill; found/selected/published/served tokens; estimated costs, action, reason, fallback và decision overhead. Phân biệt metric Java và engine, từng attempt và mốc chỉ đo được phía server.
+- **FR-018** — Dashboard PHẢI hỗ trợ realtime và lịch sử benchmark của LMCache OFF, Vanilla và Cost-Aware. Chỉ so sánh arm có điều kiện tương đương và provenance hợp lệ. Dữ liệu thiếu, stale, chưa chạy, không áp dụng hoặc chưa xác minh có trạng thái riêng, không thay bằng số 0 hay mẫu giả.
+- **FR-019** — Tích hợp observability PHẢI giữ FR-001, FR-006–008, SC-001–005 và phạm vi thuật toán V1. Việc thu, truyền và tổng hợp telemetry không chặn việc quyết định hay phục vụ.
 
 #### Tùy chọn
 
@@ -173,6 +194,8 @@ Người nghiên cứu chạy lại cùng workload ở ba chế độ **vLLM wit
 | Throughput | Bắt buộc, request thành công/s và output token/s trong cửa sổ đo | Benchmark có số request thành công, thời lượng và throughput token. Tính request/s từ số request và cùng cửa sổ đo ở ba chế độ. [Benchmark stats](../../lmcache/cli/commands/bench/engine_bench/stats.py) |
 | Estimated versus actual cost | Tùy chọn, sai lệch theo ms và độ phủ mẫu so sánh | **Cần instrumentation** để ghép estimate với phép đo cùng giai đoạn. Dùng lượt đối chứng cho nhánh không chạy và ghi giả định. |
 
+Chi tiết các family hiện có, family cần thêm và mốc đo xem [danh mục metrics](contracts/metrics-catalog.md). Hợp đồng REST, SSE và correlation xem [Metrics API](contracts/metrics-api.md).
+
 ## Success Criteria *(mandatory)*
 
 ### Measurable Outcomes
@@ -182,6 +205,10 @@ Người nghiên cứu chạy lại cùng workload ở ba chế độ **vLLM wit
 - **SC-003** — Ma trận hợp đồng và lỗi cho 0 prefix công bố vượt khả năng phục vụ, 0 sai khác kết quả greedy inference ở các ca đối chứng đã định, 0 khóa/pin/reservation do Cost-Aware còn tồn đọng sau khi hoàn tất cleanup, và 0 ca giải phóng tài nguyên của request đồng thời khác.
 - **SC-004** — Báo cáo benchmark có đủ ba chế độ, cùng tập metric bắt buộc áp dụng và trạng thái rõ ràng cho mẫu thiếu. Báo TTFT và E2E p50/p95/p99 từ mẫu theo request, throughput và lượng token cho từng workload. Mục tiêu nghiên cứu đo được là p95 TTFT trung vị qua ít nhất ba lượt chạy Cost-Aware thấp hơn giá trị tương ứng của baseline cache mặc định trên ít nhất một workload có cả hit rẻ lẫn hit đắt đã định trước. Báo cả kết quả trên workload không có cải thiện.
 - **SC-005** — Chi phí đánh giá policy được đo riêng. Ngân sách ban đầu là overhead tại p99 tối đa 0,5 ms mỗi lượt đánh giá và suy giảm throughput do thu tín hiệu tối đa 1% khi đo riêng phần thu thập trên cùng baseline. Đây là ngưỡng kiểm chứng, được ghi cùng phương pháp đo trước khi benchmark.
+
+- **SC-006** — Với fixture có retry, transfer song song, duplicate, restart và sự kiện đến sai thứ tự, các liên kết đã xác minh khớp ground truth và không đếm lặp. Ca mơ hồ hoặc thiếu nguồn giữ trạng thái tương ứng. Kiểm tra exposition xác nhận các family mới không có ID theo request/attempt/transfer trong label.
+- **SC-007** — API và Vue hiển thị mẫu thực theo FR-017 với nguồn/đơn vị đúng. Kiểm tra lỗi vLLM hoặc LMCache riêng lẻ, reconnect SSE, lịch sử qua restart Backend, quyền xem trace và OFF có 0 Cost-Aware decision sample. Nhiều client dùng cùng nhịp scrape, không phát sinh SSH call theo metric.
+- **SC-008** — Dashboard đọc được benchmark ba arm đã lưu, đối chiếu p50/p95/p99 và số mẫu với raw records. Run lịch sử thiếu arm, stage hoặc metric vẫn đọc được với trạng thái rõ ràng. Đo thêm chi phí collector khi dashboard đang mở và xác minh SC-005 trong cấu hình nghiệm thu.
 
 ## Assumptions
 

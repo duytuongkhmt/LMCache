@@ -68,6 +68,13 @@ static void
     event_host_callback(void* data) {
   auto* event = static_cast<PendingEvent*>(data);
   event->timestamp = lmcache_wall_clock_time();
+  if (event->int_metadata.find("cost_aware_submit_ns") !=
+      event->int_metadata.end()) {
+    event->int_metadata["cost_aware_completed_ns"] =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+  }
   EventRecorder::instance().push(event);
 }
 

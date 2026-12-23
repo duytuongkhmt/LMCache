@@ -1,8 +1,46 @@
 # Kết quả smoke test tương thích runtime LMCache MP
 
-**Trạng thái hiện tại — Not Run cho cả 12 ca.** Checkout đã được xác định ở `fef9a37198774da752a54878ca817af5877ecf53`. Phiên chuẩn bị chạy trên Windows, không thấy `torch`, `lmcache`, `vllm` trong Python đang dùng hay `nvidia-smi` trên PATH. `wsl.exe -l -q` trả `Wsl/EnumerateDistros/Service/E_ACCESSDENIED`. Chưa có inference, tải Redis, trace abort hoặc scrape metrics từ môi trường đích. [Runbook và ma trận kiểm thử](smoke-test-plan.md).
+**Ma trận smoke tự động ST-001–012 vẫn ở trạng thái Not Run.** Các phép đo
+canary bên dưới dùng checkout đích và workload riêng. Ma trận đầy đủ ở phần
+sau giữ bằng chứng và trạng thái theo fixture gốc. [Runbook](smoke-test-plan.md)
 
-## Thông tin cần điền khi chạy WSL2
+## Canary xác minh checkout đích trước T003
+
+Ngày 2026-12-23, chạy Ubuntu WSL2 từ `feat/tuongtd` tại
+`fab5689bdcc985619412d92acedaf4250016cf58`. Working tree có thay đổi sẵn ở
+spec, tài liệu và các file Cost-Aware từ phase trước. Lưu Git status và commit
+trong từng run. MP PID 790 (L1) và 1341 (RESP) log thực thi
+`/home/totuong/venvs/lmcache-cost-aware/bin/python` với Python 3.12.3.
+`lmcache/__init__.py` và các mapping CUDA/C++/Redis từ `/proc` đều nằm
+dưới `/mnt/d/Hangout/Master/Final/llm-cache/LMCache/lmcache`. Bản build
+local dùng version override `0.0.0` và HTTP `/commit_id` trả null.
+Identity dựa vào git HEAD, đường dẫn import và mapping của process.
+
+Hai run dùng vLLM 0.29.0, V1 Model Runner, Qwen2.5-0.5B-Instruct revision
+`7ae557604adf67be50417f59c2c2f167def9a775`, FP16, TP=1, RTX 5050, GPU
+KV cap 268435456 byte, APC bật, block 16, chunk 64 và gRPC `lmcache_driven`.
+MP HTTP dùng cổng 18110, vLLM dùng 18111, MP gRPC dùng 16560.
+L1 là DRAM 256 MiB. Run RESP dùng Redis riêng ở 16384 với `skip_l1`.
+Các tiến trình canary đã dừng sau khi thu dữ liệu.
+
+| Phép quan sát baseline | Bằng chứng |
+| --- | --- |
+| L1 cold → warm | Cold có 257 token tính cục bộ và một Store hoàn tất. Sau reset APC, warm có 256 token external từ L1 và một Retrieve hoàn tất. |
+| APC-only tiếp theo | 256 token GPU APC, 0 token external và counter Retrieve đứng ở 1. |
+| RESP cold → warm | Redis PONG. Warm có 256 L2 hit tokens, 0 L1 hit tokens, một L2 load và một Retrieve hoàn tất. |
+| Output và trạng thái sau request | Cả năm request 257 prompt tokens trả greedy token ID `16`. Snapshot sau mỗi request có 0 read-locked objects, 0 staging bytes và 0 prefetch jobs. |
+| Bộ test baseline có sẵn | 77 pass trên WSL2 cho lookup metrics, L2/GPU throughput, attribution, APC-covered lookup và abandoned lookup. |
+
+Artifact local ở `build/cost-aware-phase5/` gồm `runtime-summary.json`,
+`l1.Ert387/`, `resp.c4uI8O/`, log build/bindings và
+`baseline-pytest.log`. Đây là bằng chứng T001 và trạng thái tài nguyên sau
+request thành công. Mixed runtime, replay full-hit, ownership theo reader
+trong serving, transfer error và abort hai phía của consume vẫn chờ các ca
+tương ứng. T028 vẫn cần hiệu chuẩn latency/overlap và mốc engine-ready.
+
+## Ma trận fixture tự động ban đầu
+
+### Thông tin cần điền khi chạy WSL2
 
 | Mục | Đích | Quan sát thực tế hoặc artifact |
 | --- | --- | --- |

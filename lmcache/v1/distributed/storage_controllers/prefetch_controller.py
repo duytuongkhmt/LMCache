@@ -25,6 +25,7 @@ import enum
 import itertools
 import select
 import threading
+import time
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -42,6 +43,12 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
+from lmcache.v1.distributed.cost_aware.decision import Action, Decision
+from lmcache.v1.distributed.cost_aware.estimator import Candidate, RetrievalKey
+from lmcache.v1.distributed.cost_aware.integration import (
+    CostAwareLookupContext,
+    CostAwareRuntime,
+)
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
@@ -51,6 +58,7 @@ from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     RemoveAdapterOp,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
+    PrefetchPlan,
     PrefetchPolicy,
     _merged_or_zeros,
 )
@@ -405,6 +413,7 @@ def _build_request(
         lock_mode=spec.lock_mode,
         allowed_l1_memory_tags=spec.allowed_l1_memory_tags,
         allowed_l2_memory_tags=spec.allowed_l2_memory_tags,
+        cost_aware_context=spec.cost_aware_context,
     )
 
 
@@ -471,6 +480,12 @@ class InFlightPrefetchRequest:
     # to use; None allows all (immutable)
     allowed_l1_memory_tags: frozenset[MemoryTags] | None
     allowed_l2_memory_tags: frozenset[MemoryTags] | None
+    cost_aware_context: CostAwareLookupContext | None = None
+    cost_aware_action: Action | None = None
+    cost_aware_probe_started_ns: int | None = None
+    cost_aware_staging_started_ns: int | None = None
+    cost_aware_payload_bytes: int = 0
+    cost_aware_degraded: bool = False
 
     # The locked and reserved keys during the prefetch lifecycle.
     key_states: PrefetchKeyState = field(default_factory=PrefetchKeyState)
@@ -615,6 +630,8 @@ class PrefetchController(StorageControllerInterface):
         adapter_descriptors: list[L2AdapterDescriptor],
         policy: PrefetchPolicy,
         inflight_watermark: float = 0.5,
+        *,
+        cost_aware: CostAwareRuntime | None = None,
     ) -> None:
         self._l1_managers: dict[int, L1ManagerInterface] = {
             desc.index: mgr
@@ -632,6 +649,7 @@ class PrefetchController(StorageControllerInterface):
             desc.index: desc for desc in adapter_descriptors
         }
         self._policy = policy
+        self._cost_aware = cost_aware
         self._l2_affinity = {
             d.index: resolve_l1_affinity(d.config, self._l1_managers)
             for d in adapter_descriptors
@@ -1359,6 +1377,8 @@ class PrefetchController(StorageControllerInterface):
             Locks are taken regardless of the lock mode; under ``NO_LOCK``
             they are released when the request finishes.
         """
+        if request.cost_aware_context is not None:
+            request.cost_aware_probe_started_ns = time.monotonic_ns()
         flattened_keys = request.get_flattened_keys()
         num_rows = len(request.key_groups)
         num_cols = len(request.key_groups[0].keys)
@@ -1398,6 +1418,84 @@ class PrefetchController(StorageControllerInterface):
             if not completed:
                 self._release_all_locks(request)
 
+    def _evaluate_cost_aware(
+        self,
+        runtime: CostAwareRuntime,
+        context: CostAwareLookupContext,
+        request: InFlightPrefetchRequest,
+        plan: PrefetchPlan,
+        active_l2_descs: dict[int, L2AdapterDescriptor],
+    ) -> Decision:
+        """Translate the locked baseline into an estimator candidate."""
+        p, a, s, end, chunk = (
+            context.prompt_tokens,
+            context.apc_tokens,
+            context.start_token,
+            context.end_token,
+            context.chunk_size,
+        )
+        if (
+            not context.first_prefill_verified
+            or a is None
+            or request.fetching_policy != "prefix"
+            or request.lock_mode != PrefetchLockMode.LOCK
+            or not 0 <= s <= a < p
+            or not s < end <= p
+            or s % chunk
+            or end % chunk
+            or any(row.sliding_window_size != -1 for row in request.key_groups)
+        ):
+            return runtime.fallback("unsupported_lookup")
+        l1 = _merged_or_zeros(plan.l1_planned_keys, request.key_groups)
+        l2 = _merged_or_zeros(plan.l2_planned_keys, request.key_groups)
+        groups = request.key_groups
+        selected = (l1 + l2).to_list()
+        kept, _ = fold_unfold_grouped(
+            selected, [row.sliding_window_size for row in groups]
+        )
+        hit = s + kept * chunk
+        if not kept:
+            return runtime.evaluate(None)
+        # Full-hit replay and final-block allocation need connector evidence.
+        if hit > end or hit <= a or hit == p:
+            return runtime.fallback("unsupported_lookup")
+        snapshot = runtime.prefill.snapshot
+        if snapshot is None:
+            return runtime.fallback(runtime.prefill.reason or "profile_incompatible")
+
+        sizes = [
+            get_size_bytes(g.layout_desc.shapes, g.layout_desc.dtypes) for g in groups
+        ]
+        l2_bytes = sum(
+            size * row.popcount() for size, row in zip(sizes, l2.to_list(), strict=True)
+        )
+        restore_bytes = sum(
+            size * row.popcount() for size, row in zip(sizes, selected, strict=True)
+        )
+        adapters = tuple(
+            sorted(
+                f"{active_l2_descs[index].type_name}:{index}"
+                for index, cells in plan.l2_planned_keys.items()
+                if cells.popcount()
+            )
+        )
+        if l2_bytes:
+            tier = "mixed" if l1.popcount() else "l2"
+        else:
+            tier = "l1"
+        key = RetrievalKey(
+            tier=tier,
+            transfer_path="lmcache_driven",
+            l2_adapters=adapters,
+            layout=str([(g.layout_desc.shapes, g.layout_desc.dtypes) for g in groups]),
+            load_class="isolated_same_cell_bursts",
+            l2_byte_bucket=l2_bytes,
+            restore_byte_bucket=restore_bytes,
+        )
+        return runtime.evaluate(
+            Candidate(p, a, hit, min(hit, p - 1), snapshot.fingerprint, key)
+        )
+
     def _plan_load(
         self,
         request: InFlightPrefetchRequest,
@@ -1424,6 +1522,73 @@ class PrefetchController(StorageControllerInterface):
             l2_adapter_descs=active_l2_descs,
             fetching_policy=request.fetching_policy,
         )
+
+        context = request.cost_aware_context
+        if context is not None and self._cost_aware is not None:
+            if request.cost_aware_action is None:
+                plan_ready_ns = time.monotonic_ns()
+                decision = self._evaluate_cost_aware(
+                    self._cost_aware, context, request, load_plan, active_l2_descs
+                )
+                decision_ns = time.monotonic_ns() - plan_ready_ns
+                request.cost_aware_action = decision.action
+                probe_started_ns = request.cost_aware_probe_started_ns
+                logger.debug(
+                    "Cost-Aware attempt=%d request=%s model=%s action=%s reason=%s "
+                    "lookup_to_plan_ms=%.3f probe_to_plan_ms=%s decision_ms=%.3f",
+                    request.request_id,
+                    context.external_request_id,
+                    context.model_name,
+                    decision.action.value,
+                    decision.reason,
+                    (plan_ready_ns - context.lookup_started_ns) / 1e6,
+                    (plan_ready_ns - probe_started_ns) / 1e6
+                    if probe_started_ns is not None
+                    else None,
+                    decision_ns / 1e6,
+                )
+                bus = get_event_bus()
+                if bus.has_subscribers(EventType.COST_AWARE_DECISION):
+                    windows = [row.sliding_window_size for row in request.key_groups]
+                    planned = _merged_or_zeros(
+                        load_plan.l1_planned_keys + load_plan.l2_planned_keys,
+                        request.key_groups,
+                    )
+                    found, _ = fold_unfold_grouped(
+                        request.found_cells.to_list(), windows
+                    )
+                    selected, _ = fold_unfold_grouped(planned.to_list(), windows)
+                    estimate = decision.estimate
+                    retrieval_ms = estimate.incremental_retrieval_ms
+                    bus.publish(
+                        Event(
+                            EventType.COST_AWARE_DECISION,
+                            metadata={
+                                "prefetchRequestId": request.request_id,
+                                "externalRequestId": context.external_request_id,
+                                "startToken": context.start_token,
+                                "endToken": context.end_token,
+                                "lookupStartedNs": context.lookup_started_ns,
+                                "planReadyNs": plan_ready_ns,
+                                "probeStartedNs": probe_started_ns,
+                                "decisionNs": decision_ns,
+                                "action": decision.action.value,
+                                "reason": decision.reason,
+                                "marginMs": decision.safety_margin_ms,
+                                "profileId": estimate.profile_id,
+                                "avoidedPrefillMs": estimate.avoided_prefill_ms,
+                                "incrementalRetrievalMs": retrieval_ms,
+                                "foundTokens": found * context.chunk_size,
+                                "selectedTokens": (
+                                    0
+                                    if decision.action is Action.RECOMPUTE
+                                    else selected * context.chunk_size
+                                ),
+                            },
+                        )
+                    )
+            if request.cost_aware_action is Action.RECOMPUTE:
+                load_plan = PrefetchPlan(MapState(), MapState())
 
         l1_dropped = states.l1_locked_keys - load_plan.l1_planned_keys
         l2_dropped = states.l2_locked_keys - load_plan.l2_planned_keys
@@ -1501,6 +1666,13 @@ class PrefetchController(StorageControllerInterface):
             if self._is_l2_eligible(request, l2_idx)
         }
         self._plan_load(request, active_l2_descs)
+        if request.cost_aware_action is Action.RECOMPUTE:
+            return
+
+        if request.cost_aware_context is not None and any(
+            cells.popcount() for _, cells in states.l2_locked_keys.items()
+        ):
+            request.cost_aware_staging_started_ns = time.monotonic_ns()
 
         # Step 3: reserve L1 write buffers for the planned L2 keys
         # with L1-L2 affinity.
@@ -1533,6 +1705,8 @@ class PrefetchController(StorageControllerInterface):
         # Steps 4 and 5 only matter when some reservation failed; otherwise the
         # L2 plan is fully reserved and the replan would return the same plan.
         if num_failed_reservations > 0:
+            if request.cost_aware_context is not None:
+                request.cost_aware_degraded = True
             # Step 4: drop the L2 locks whose L1 reservation failed.
             l2_locked_keys_new = MapState()
             for l2_idx, bitmap2d in states.l2_locked_keys.items():
@@ -1590,6 +1764,8 @@ class PrefetchController(StorageControllerInterface):
 
             # Groups may differ in object size, so sum per object.
             total_bytes = sum(obj.get_size() for obj in objects)
+            if request.cost_aware_context is not None:
+                request.cost_aware_payload_bytes += total_bytes
             request.load_bytes_by_adapter[l2_idx] = total_bytes
             self._event_bus.publish(
                 Event(
@@ -1746,6 +1922,8 @@ class PrefetchController(StorageControllerInterface):
             if loaded_keys:
                 l1_manager.track_prefetch_locked(loaded_keys)
             if failed_keys:
+                if request.cost_aware_context is not None:
+                    request.cost_aware_degraded = True
                 l1_manager.finish_write_and_delete(failed_keys, tag=tag)
 
             # Unlock L2
@@ -1845,6 +2023,14 @@ class PrefetchController(StorageControllerInterface):
         else:
             l2_hit_cells = hit_cells.zeros_like()
         l1_hit_cells = hit_cells - l2_hit_cells
+        if request.cost_aware_staging_started_ns is not None:
+            logger.debug(
+                "Cost-Aware attempt=%d staging_to_plan_settled_ms=%.3f "
+                "l2_ready_cells=%d",
+                request.request_id,
+                (time.monotonic_ns() - request.cost_aware_staging_started_ns) / 1e6,
+                l2_hit_cells.popcount(),
+            )
 
         self._publish_result(
             request,
@@ -1853,6 +2039,7 @@ class PrefetchController(StorageControllerInterface):
                 l1_hit_cells=l1_hit_cells.to_list(),
                 l2_hit_cells=l2_hit_cells.to_list(),
                 found_cells=request.found_cells.to_list(),
+                external_reuse_declined=request.cost_aware_action is Action.RECOMPUTE,
                 l1_owners={
                     key: self._l1_managers[idx].l1_manager_id
                     for idx, locked in states.l1_locked_keys.items()
@@ -1860,6 +2047,12 @@ class PrefetchController(StorageControllerInterface):
                 }
                 if request.lock_mode == PrefetchLockMode.LOCK
                 else {},
+            ),
+            l1_ready_ns=(
+                time.monotonic_ns()
+                if request.cost_aware_staging_started_ns is not None
+                and l2_hit_cells.popcount()
+                else None
             ),
         )
         logger.debug(
@@ -1871,7 +2064,12 @@ class PrefetchController(StorageControllerInterface):
         )
 
     def _publish_result(
-        self, request: InFlightPrefetchRequest, result: PrefetchResult
+        self,
+        request: InFlightPrefetchRequest,
+        result: PrefetchResult,
+        *,
+        failed: bool = False,
+        l1_ready_ns: int | None = None,
     ) -> None:
         """Store the request's result and wake any waiter.
 
@@ -1894,6 +2092,26 @@ class PrefetchController(StorageControllerInterface):
         # keys _finish_request already released.
         if abandoned and request.lock_mode == PrefetchLockMode.LOCK:
             self._release_all_locks(request)
+        if request.cost_aware_context is not None:
+            metadata: dict[str, str | int | None] = {
+                "prefetchRequestId": request.request_id,
+                "payloadLogicalBytes": request.cost_aware_payload_bytes,
+                "outcome": (
+                    "abandoned"
+                    if abandoned
+                    else "failure"
+                    if failed
+                    else "degraded"
+                    if request.cost_aware_degraded
+                    else "settled"
+                ),
+            }
+            if l1_ready_ns is not None and metadata["outcome"] == "settled":
+                metadata["stagingStartedNs"] = request.cost_aware_staging_started_ns
+                metadata["l1ReadyNs"] = l1_ready_ns
+            get_event_bus().publish(
+                Event(EventType.COST_AWARE_SETTLED, metadata=metadata)
+            )
 
     def _abort_request(self, request: InFlightPrefetchRequest) -> None:
         """Give up on a request after an error: return everything it holds,
@@ -1907,6 +2125,7 @@ class PrefetchController(StorageControllerInterface):
                 l1_hit_cells=empty.zeros_like().to_list(),
                 l2_hit_cells=empty.zeros_like().to_list(),
             ),
+            failed=True,
         )
         self._retire_request(request)
 

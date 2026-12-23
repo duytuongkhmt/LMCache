@@ -32,6 +32,9 @@ from lmcache.v1.mp_observability.config import (
 )
 from lmcache.v1.mp_observability.event_bus import get_event_bus
 from lmcache.v1.mp_observability.otel_init import shutdown_grpc_otel_metrics
+from lmcache.v1.mp_observability.subscribers.metrics.cost_aware import (
+    CostAwareSubscriber,
+)
 from lmcache.v1.mp_observability.trace.lifecycle import EVENTS_LEVEL
 from lmcache.v1.multiprocess.config import (
     DEFAULT_COORDINATOR_CONFIG,
@@ -184,6 +187,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     app.state.request_server = request_server
     app.state.engine = engine
+    bus = get_event_bus()
+    http_config = _configs.get("http")
+    internal_http = http_config is not None and http_config.http_host in (
+        "127.0.0.1",
+        "::1",
+        "localhost",
+    )
+    app.state.cost_aware_subscriber = None
+    if mp_config.cost_aware_kv_reuse and bus.enabled:
+        subscriber = CostAwareSubscriber(bus)
+        bus.register_subscriber(subscriber)
+        if internal_http or app.state.http_authentication.enabled:
+            app.state.cost_aware_subscriber = subscriber
     # Typed per-app context the cache handlers resolve via ``get_context``
     # (built now that the engine is ready).
     app.state.context = build_context(engine)

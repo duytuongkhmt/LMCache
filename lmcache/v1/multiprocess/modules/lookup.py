@@ -2,6 +2,7 @@
 """LookupModule: lookup, prefetch polling, and session lifecycle."""
 
 # Standard
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
 import threading
@@ -21,6 +22,7 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
+from lmcache.v1.distributed.cost_aware.integration import CostAwareLookupContext
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.multiprocess.engine_context import (
@@ -293,6 +295,9 @@ class LookupModule(DiscoverableModule):
             chunk size.
         load_policy: Decides per lookup whether to serve the request or let
             the engine recompute it. Defaults to ``DefaultKVLoadPolicy``.
+        cost_aware_enabled: Collect inputs for the optional post-probe decision.
+        verify_first_prefill: Trusted in-process proof of the request scope.
+            The current wire supplies no such proof.
     """
 
     module_name = "lookup"
@@ -306,15 +311,25 @@ class LookupModule(DiscoverableModule):
                 build_ctx.mp_config.kv_load_policy,
                 build_ctx.mp_config.runtime_plugin_config.extra_config,
             ),
+            cost_aware_enabled=(
+                build_ctx.mp_config.cost_aware_kv_reuse
+                and build_ctx.mp_config.engine_type == "default"
+                and build_ctx.mp_config.supported_transfer_mode == "lmcache_driven"
+            ),
         )
 
     def __init__(
         self,
         ctx: MPCacheServerContext,
         load_policy: KVLoadPolicy = _DEFAULT_LOAD_POLICY,
+        *,
+        cost_aware_enabled: bool = False,
+        verify_first_prefill: Callable[[IPCCacheServerKey], bool] | None = None,
     ) -> None:
         self._ctx = ctx
         self._load_policy = load_policy
+        self._cost_aware_enabled = cost_aware_enabled
+        self._verify_first_prefill = verify_first_prefill
         self._prefetch_jobs: dict[str, _PrefetchJob] = {}
         self._prefetch_job_lock = threading.Lock()
         ctx.session_manager.destroy_listeners.append(self._release_unconsumed_lookup)
@@ -370,6 +385,7 @@ class LookupModule(DiscoverableModule):
                 need token ids, or not one per complete chunk of
                 ``[0, end)`` (see ``check_chunk_hash_key``).
         """
+        lookup_started_ns = time.monotonic_ns() if self._cost_aware_enabled else None
         check_chunk_hash_key(self._ctx, key)
         model_name, world_size = key.model_name, key.world_size
         self._ctx.event_bus.publish(
@@ -467,6 +483,7 @@ class LookupModule(DiscoverableModule):
         # The paths below that probe the unfull chunk also count its tokens,
         # so a tail hit can never push the hit rate above 1.
         probed_tokens = looked_up_tokens + unfull_tail_tokens
+        first_lookup = lookup_started_ns is not None and session.lookup_ipc_key is None
         session.begin_lookup(key)
 
         group_layout_descs = self._ctx.layout_desc_registry.find_group_layout_descs(
@@ -577,7 +594,29 @@ class LookupModule(DiscoverableModule):
                 )
             )
 
+        cost_aware_context = None
+        if lookup_started_ns is not None:
+            request_configs = key.request_configs or {}
+            apc = request_configs.get("lmcache.hint.engine_computed_tokens")
+            cost_aware_context = CostAwareLookupContext(
+                external_request_id=key.request_id,
+                model_name=model_name,
+                lookup_started_ns=lookup_started_ns,
+                prompt_tokens=key.num_tokens,
+                apc_tokens=apc if type(apc) is int else None,
+                start_token=key.start,
+                end_token=key.end,
+                chunk_size=chunk_size,
+                first_prefill_verified=(
+                    first_lookup
+                    and bool(key.token_bytes)
+                    and "lmcache.hint.unfull_chunk_grid" not in request_configs
+                    and self._verify_first_prefill is not None
+                    and self._verify_first_prefill(key)
+                ),
+            )
         spec = PrefetchTaskSpec(
+            cost_aware_context=cost_aware_context,
             key_groups=ipc_key_to_grouped_object_keys(
                 key,
                 suffix_hashes,
@@ -1010,12 +1049,22 @@ class LookupModule(DiscoverableModule):
                 job.token_hasher,
             )
             if job.unfull_chunk_lookup_key is not None
+            and not result.external_reuse_declined
             else (0, 0, {})
         )
+        boundary = unfull_chunk_boundary or found_count * job.chunk_size
+        attempt_id = job.handle.prefetch_request_id
         session.record_prefetch_result(
             found_count,
             tuple(range(job.attn_desc.num_object_groups)),
             {**result.l1_owners, **unfull_chunk_owners},
+            cost_aware_publication=(
+                (attempt_id, job.start_chunk * job.chunk_size, boundary)
+                if self._cost_aware_enabled
+                and attempt_id >= 0
+                and not result.external_reuse_declined
+                else None
+            ),
         )
 
         chunk_size = job.chunk_size
@@ -1034,6 +1083,18 @@ class LookupModule(DiscoverableModule):
         # Prefix served by either cache: both ranges start at 0 and overlap in
         # the sub-chunk gap below the lookup start, so take the longer, not the sum.
         request_hit_tokens = max(job.engine_hit_tokens, covered_tokens + hit_tokens)
+        if self._cost_aware_enabled and attempt_id >= 0:
+            self._ctx.event_bus.publish(
+                Event(
+                    EventType.COST_AWARE_PUBLICATION,
+                    metadata={
+                        "prefetchRequestId": attempt_id,
+                        "publishedTokens": hit_tokens,
+                        "boundaryToken": boundary,
+                        "l2Tokens": l2_chunks * chunk_size,
+                    },
+                )
+            )
         self._ctx.event_bus.publish(
             Event(
                 event_type=EventType.MP_LOOKUP_PREFETCH_END,
@@ -1066,7 +1127,7 @@ class LookupModule(DiscoverableModule):
         with self._prefetch_job_lock:
             self._prefetch_jobs.pop(job.request_id, None)
 
-        return unfull_chunk_boundary or found_count * chunk_size
+        return boundary
 
     def _lock_unfull_chunk(
         self,

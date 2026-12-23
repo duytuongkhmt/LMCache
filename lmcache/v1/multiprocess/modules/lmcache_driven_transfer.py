@@ -1493,6 +1493,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
 
             transfer_key = next_transfer_key(key.request_id)
+            cost_aware_submit_ns = (
+                time.monotonic_ns()
+                if self._ctx.event_bus.has_subscribers(EventType.COST_AWARE_DECISION)
+                else None
+            )
             self._ctx.event_bus.publish_on_stream(
                 cache_context.cupy_stream,
                 Event(
@@ -1578,6 +1583,19 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
 
             prefetched_keys: list[ObjectKey] = []
             read_owners = self._ctx.get_read_owners(key.request_id)
+            cost_aware_attempt = None
+            if cost_aware_submit_ns is not None:
+                publication_session = self._ctx.session_manager.get(key.request_id)
+                if publication_session is not None:
+                    transfer_keys = unfull_retained_keys + [
+                        obj_key
+                        for group, keys in enumerate(obj_keys_per_obj_group)
+                        if group not in skipped_groups
+                        for obj_key in keys[group_skips[group] :]
+                    ]
+                    cost_aware_attempt = publication_session.match_prefetch_publication(
+                        key.start, key.end, read_owners, transfer_keys
+                    )
             retained_keys = [
                 obj_key
                 for group, keys in enumerate(obj_keys_per_obj_group)
@@ -1664,6 +1682,25 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                             "cache_salt": key.cache_salt,
                             "total_bytes": total_bytes,
                             "transfer_key": transfer_key,
+                            **(
+                                {
+                                    "cost_aware_submit_ns": cost_aware_submit_ns,
+                                    "start_token": key.start,
+                                    "end_token": key.end,
+                                    **(
+                                        {"cost_aware_attempt": cost_aware_attempt}
+                                        if cost_aware_attempt is not None
+                                        else {}
+                                    ),
+                                    **(
+                                        {"kv_rank": key.worker_id}
+                                        if key.worker_id is not None
+                                        else {}
+                                    ),
+                                }
+                                if cost_aware_submit_ns is not None
+                                else {}
+                            ),
                         },
                     ),
                     tokens_if_succeeded=(

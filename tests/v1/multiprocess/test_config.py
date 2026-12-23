@@ -151,6 +151,38 @@ def _parse_mp(argv: list[str]) -> MPServerConfig:
     return parse_args_to_mp_server_config(parser.parse_args(argv))
 
 
+def test_cost_aware_cli_defaults() -> None:
+    config = _parse_mp([])
+    assert config.cost_aware_kv_reuse is False
+    assert config.cost_aware_safety_margin_ms == 1
+    assert config.cost_aware_profile is None
+
+
+def test_cost_aware_cli_opt_in() -> None:
+    config = _parse_mp(
+        [
+            "--cost-aware-kv-reuse",
+            "--cost-aware-safety-margin-ms",
+            "0.25",
+            "--cost-aware-profile",
+            "prefill.json",
+        ]
+    )
+    assert config.cost_aware_kv_reuse is True
+    assert config.cost_aware_safety_margin_ms == 0.25
+    assert config.cost_aware_profile == "prefill.json"
+
+
+@pytest.mark.parametrize("margin", ["-1", "inf", "nan"])
+def test_cost_aware_cli_rejects_invalid_margin(
+    margin: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        _parse_mp(["--cost-aware-safety-margin-ms", margin])
+    assert error.value.code == 2
+    assert "must be finite and non-negative" in capsys.readouterr().err
+
+
 def test_transport_defaults_to_grpc():
     assert _parse_mp([]).transport == "grpc"
     assert MPServerConfig().transport == "grpc"

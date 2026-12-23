@@ -26,6 +26,7 @@ from lmcache.v1.distributed.config import (
     add_storage_manager_args,
     parse_args_to_config,
 )
+from lmcache.v1.distributed.cost_aware.integration import CostAwareRuntime
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.config import (
     ObservabilityConfig,
@@ -446,6 +447,13 @@ def _start_cache_server(
         full_sw_kv=is_blend,
         session_ttl_seconds=mp_config.session_ttl_seconds,
         requires_global_chunk_size=is_blend or bool(coordinator_config.url),
+        cost_aware=(
+            CostAwareRuntime.from_path(
+                mp_config.cost_aware_profile, mp_config.cost_aware_safety_margin_ms
+            )
+            if mp_config.cost_aware_kv_reuse
+            else None
+        ),
     )
 
     components = _build_server_components(ctx, mp_config, coordinator_config)

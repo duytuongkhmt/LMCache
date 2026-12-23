@@ -1,5 +1,24 @@
 # LMCache MP Mode Observability Metrics
 
+## Cost-aware reuse
+
+| Prometheus metric | Type | Description |
+|---|---|---|
+| `lmcache_mp_cost_aware_lookup_to_plan_seconds` | Histogram | Lookup receipt to baseline plan ready |
+| `lmcache_mp_cost_aware_probe_seconds` | Histogram | Probe start to baseline plan ready |
+| `lmcache_mp_cost_aware_decision_overhead_seconds` | Histogram | Candidate evaluation and decision |
+| `lmcache_mp_cost_aware_l2_load_to_l1_ready_seconds` | Histogram | Staging start to successful L1 settlement |
+| `lmcache_mp_cost_aware_gpu_restore_mp_seconds` | Histogram | Submit to CUDA stream completion in MP |
+| `lmcache_mp_cost_aware_attempts_total` | Counter | Decisions by disposition and reason |
+| `lmcache_mp_cost_aware_outcomes_total` | Counter | Prefetch settlements by outcome |
+| `lmcache_mp_cost_aware_prefix_tokens_total` | Counter | External tokens by found, selected or published stage |
+| `lmcache_mp_cost_aware_telemetry_dropped_total` | Counter | Events evicted from HTTP replay history |
+
+Replay uses `GET /telemetry/cost-aware/events?cursor=&limit=` on the MP
+HTTP frontend. The endpoint requires a loopback bind or configured HTTP
+authentication. MP completion and token publication describe what the MP
+server observed. Engine readiness and usage require engine-side evidence.
+
 ## Overview
 
 The observability system uses an **EventBus with pub/sub dispatch** and

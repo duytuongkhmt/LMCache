@@ -184,22 +184,37 @@ class MPServerConfig:
     server_modules: list[ExtServerModuleSpec] = field(default_factory=list)
     """Out-of-tree ``DiscoverableModule`` classes to import explicitly."""
 
+    cost_aware_kv_reuse: bool = False
+    """Opt into evaluating eligible server-driven external prefix reuse."""
+
+    cost_aware_safety_margin_ms: float = 1.0
+    """Net benefit in milliseconds that an external load must exceed."""
+
+    cost_aware_profile: str | None = None
+    """Prefill artifact path, read once at startup when opted in."""
+
     @property
     def enable_dedup_content(self) -> bool:
         """Deprecated alias of :attr:`enable_dedup_content_fingerprint`."""
         return self.enable_dedup_content_fingerprint
 
     def __post_init__(self) -> None:
-        """Validate the chunk size and worker-reaping timeouts.
+        """Validate chunk size, worker-reaping timeouts and the cost margin.
 
         Raises:
             ValueError: If the chunk size is not positive, a timeout is
                 non-finite, the reap timeout is negative or a non-zero value
                 below the 30 s floor, or the registration grace is below the
-                reap timeout.
+                reap timeout, or the cost margin is not finite and nonnegative.
         """
         reap = self.worker_reap_timeout_seconds
         grace = self.worker_registration_grace_seconds
+        if (
+            isinstance(self.cost_aware_safety_margin_ms, bool)
+            or not math.isfinite(self.cost_aware_safety_margin_ms)
+            or self.cost_aware_safety_margin_ms < 0
+        ):
+            raise ValueError("cost-aware safety margin must be finite and non-negative")
         if self.chunk_size < 1:
             raise ValueError(f"chunk size must be positive; got {self.chunk_size}")
         if self.grpc_server_workers < 1:
@@ -408,6 +423,13 @@ class CoordinatorConfig:
 
 
 DEFAULT_COORDINATOR_CONFIG = CoordinatorConfig()
+
+
+def _cost_aware_margin(value: str) -> float:
+    margin = float(value)
+    if not math.isfinite(margin) or margin < 0:
+        raise argparse.ArgumentTypeError("must be finite and non-negative")
+    return margin
 
 
 def add_mp_server_args(
@@ -682,6 +704,22 @@ def add_mp_server_args(
         '\'{"module_path":"lmcache.v1.multiprocess.plugin_modules.qstore"}\' '
         "for query-tensor transfer.",
     )
+    parser.add_argument(
+        "--cost-aware-kv-reuse",
+        action="store_true",
+        help="Evaluate eligible external KV reuse candidates.",
+    )
+    parser.add_argument(
+        "--cost-aware-safety-margin-ms",
+        type=_cost_aware_margin,
+        default=1.0,
+        help="Required net benefit in milliseconds (default: 1).",
+    )
+    parser.add_argument(
+        "--cost-aware-profile",
+        metavar="PATH",
+        help="Offline cost profile read once at startup when enabled.",
+    )
     return parser
 
 
@@ -705,6 +743,9 @@ def parse_args_to_mp_server_config(
     except json.JSONDecodeError as exc:
         raise ValueError("--runtime-plugin-config is not valid JSON: %s" % exc) from exc
     return MPServerConfig(
+        cost_aware_kv_reuse=args.cost_aware_kv_reuse,
+        cost_aware_safety_margin_ms=args.cost_aware_safety_margin_ms,
+        cost_aware_profile=args.cost_aware_profile,
         instance_id=args.instance_id or str(uuid.uuid4()),
         transport=args.transport,
         host=args.host,

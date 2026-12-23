@@ -44,7 +44,7 @@ def _make_blake3_packed_hash_func() -> Callable:
     # Third Party
     import blake3 as _blake3
 
-    def blake3_packed_hash(chunk: bytes, prefix_hash: Any) -> bytes:
+    def blake3_packed_hash(chunk: bytes | memoryview, prefix_hash: Any) -> bytes:
         h = _blake3.blake3()
         # Serialize prefix hash
         if isinstance(prefix_hash, bytes):
@@ -92,7 +92,7 @@ class TokenHasher:
         self.hash_func = self._get_hash_func(hash_algorithm)
         #: blake3 hashes the packed layout directly; every other algorithm
         #: unpacks first and so only saves the transport cost.
-        self._packed_hash_func: Callable[[bytes, Any], Any] = (
+        self._packed_hash_func: Callable[[bytes | memoryview, Any], Any] = (
             _make_blake3_packed_hash_func()
             if hash_algorithm == "blake3"
             else self._hash_by_unpacking
@@ -223,11 +223,13 @@ class TokenHasher:
             prefix_hash = self.none_hash
         return self.hash_func((prefix_hash, tuple(tokens), None))
 
-    def _hash_by_unpacking(self, chunk: bytes, prefix_hash: Any) -> Any:
+    def _hash_by_unpacking(self, chunk: bytes | memoryview, prefix_hash: Any) -> Any:
         """Hash a packed chunk via the token-list calling convention."""
         return self.hash_tokens(unpack_token_ids(chunk), prefix_hash)
 
-    def hash_packed_chunk(self, chunk: bytes, prefix_hash: Any = None) -> Any:
+    def hash_packed_chunk(
+        self, chunk: bytes | memoryview, prefix_hash: Any = None
+    ) -> Any:
         """Hash one packed chunk with a rolling prefix.
 
         Args:

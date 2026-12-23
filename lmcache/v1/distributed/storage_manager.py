@@ -35,6 +35,7 @@ from lmcache.v1.distributed.config import (
     requires_single_l1_memory_region,
     unwrap_l2_adapter_config,
 )
+from lmcache.v1.distributed.cost_aware.integration import CostAwareRuntime
 from lmcache.v1.distributed.error import L1Error, L1ReconfigureError, strerror
 from lmcache.v1.distributed.internal_api import (
     L1ManagerInterface,
@@ -125,12 +126,18 @@ def _validate_write_targets(
 
 
 class StorageManager:
-    def __init__(self, config: StorageManagerConfig) -> None:
+    def __init__(
+        self,
+        config: StorageManagerConfig,
+        *,
+        cost_aware: CostAwareRuntime | None = None,
+    ) -> None:
         """Create the configured L1 managers and their affinity-bound L2 controllers.
 
         Args:
             config: L1 managers, L2 adapters, eviction, policy and notifier
                 settings.
+            cost_aware: Optional evaluator for the first eligible lookup plan.
 
         Raises:
             ValueError: An L1 configuration is invalid or maps a Device-DAX
@@ -263,6 +270,7 @@ class StorageManager:
                 adapter_descriptors=list(self._adapter_descriptors.values()),
                 policy=create_prefetch_policy(config.prefetch_policy),
                 inflight_watermark=config.prefetch_inflight_watermark,
+                cost_aware=cost_aware,
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)

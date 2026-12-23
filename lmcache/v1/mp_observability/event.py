@@ -34,6 +34,10 @@ class EventType(Enum):
     L1_READ_FAILED = "l1.read.failed"
 
     # StorageManager events
+    COST_AWARE_DECISION = "cost_aware.decision"
+    COST_AWARE_SETTLED = "cost_aware.settled"
+    COST_AWARE_PUBLICATION = "cost_aware.publication"
+
     SM_READ_PREFETCHED_FINISHED = "sm.read.prefetched_finished"
     SM_WRITE_RESERVED = "sm.write.reserved"
     SM_WRITE_FINISHED = "sm.write.finished"

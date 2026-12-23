@@ -271,7 +271,18 @@ void RedisConnector::do_single_get(WorkerConn& conn, const std::string& key,
 
   // 1. recv size header
   std::vector<char> recv_size_header_buf(size_header.size());
-  conn.recv_exactly(recv_size_header_buf.data(), size_header.size());
+  // A nil bulk reply is shorter than a large object's size header. Read its
+  // prefix first so a key deleted after EXISTS cannot stall the load.
+  constexpr size_t prefix_size = 2;
+  conn.recv_exactly(recv_size_header_buf.data(), prefix_size);
+  if (std::memcmp(recv_size_header_buf.data(), "$-", prefix_size) == 0) {
+    if (conn.recv_line() == "1\r\n") {
+      throw std::runtime_error("GET: key not found");
+    }
+    throw std::runtime_error("GET: invalid negative bulk length");
+  }
+  conn.recv_exactly(recv_size_header_buf.data() + prefix_size,
+                    size_header.size() - prefix_size);
   if (std::memcmp(recv_size_header_buf.data(), size_header.data(),
                   size_header.size()) != 0) {
     throw std::runtime_error("GET: size header mismatch");
