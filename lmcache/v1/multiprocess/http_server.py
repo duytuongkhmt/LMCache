@@ -50,6 +50,10 @@ from lmcache.v1.multiprocess.config import (
     parse_args_to_http_frontend_config,
     parse_args_to_mp_server_config,
 )
+from lmcache.v1.multiprocess.cost_aware_refresh import (
+    ProfileRefresher,
+    measurement_cleanup,
+)
 from lmcache.v1.multiprocess.http_api_registry import (
     HTTPAPIRegistry,
 )
@@ -203,6 +207,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Typed per-app context the cache handlers resolve via ``get_context``
     # (built now that the engine is ready).
     app.state.context = build_context(engine)
+    app.state.cost_aware_refresher = None
+    if app.state.cost_aware_subscriber is not None and internal_http:
+        host = "[::1]" if http_config.http_host == "::1" else http_config.http_host
+        app.state.cost_aware_refresher = ProfileRefresher(
+            mp_config.cost_aware_profile,
+            mp_config.cost_aware_safety_margin_ms,
+            f"http://{host}:{http_config.http_port}",
+            engine.storage_manager.get_cost_aware,
+            engine.storage_manager.set_cost_aware,
+            measurement_cleanup(engine, app.state.context.prefetch_service),
+        )
     app.state.plugin_launcher = plugin_launcher
 
     # Optionally register this server with an MP coordinator (enabled when

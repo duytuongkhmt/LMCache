@@ -1310,6 +1310,14 @@ class StorageManager:
                 self._closing_adapters.discard(adapter_id)
             logger.info("Deleted L2 adapter %d", adapter_id)
 
+    def get_cost_aware(self) -> CostAwareRuntime | None:
+        """Return the cost-aware evaluator in use, or None when disabled."""
+        return self._prefetch_controller.cost_aware
+
+    def set_cost_aware(self, runtime: CostAwareRuntime) -> None:
+        """Replace the cost-aware evaluator from the next decision on."""
+        self._prefetch_controller.cost_aware = runtime
+
     def l2_adapters(self) -> list[tuple[L2AdapterDescriptor, L2AdapterInterface]]:
         """Return all active L2 adapters paired with descriptors, in
         ascending adapter-id order (== configuration order for the initial

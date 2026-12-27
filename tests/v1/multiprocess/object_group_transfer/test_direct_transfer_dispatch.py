@@ -192,3 +192,17 @@ def test_dispatch_skips_direct_without_native_support(monkeypatch, native):
     direct.assert_not_called()
     staged.assert_called_once()
     native.direct_copy_format_supported.assert_not_called()
+
+
+@pytest.mark.parametrize("wsl", [False, True])
+def test_batch_memcpy_is_off_on_wsl(monkeypatch, wsl):
+    """WSL2 faults on batched copies of cudaHostRegister'd memory, so the
+    driver-level support must not be enough there."""
+    ops = SimpleNamespace(
+        execute_direct_copy_transfer=None, batch_memcpy_supported=lambda: True
+    )
+    monkeypatch.setattr(direct_copy, "device_ops", ops)
+    monkeypatch.setattr(
+        direct_copy.os.path, "exists", lambda path: wsl and path == "/dev/dxg"
+    )
+    assert direct_copy._resolve_batch_memcpy() is not wsl

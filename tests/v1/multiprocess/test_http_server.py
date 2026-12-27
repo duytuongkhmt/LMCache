@@ -47,6 +47,7 @@ def test_lifespan_owns_transport_neutral_request_server(
     engine = MagicMock()
     event_bus = MagicMock()
     mp_config = MagicMock()
+    mp_config.cost_aware_kv_reuse = False
     mp_config.runtime_plugin_config.locations = []
 
     monkeypatch.setattr(

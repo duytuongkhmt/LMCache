@@ -117,6 +117,18 @@ python -m pytest --basetemp "$test_dir/pytest" -q \
 
 Runtime MP cài sẵn dùng build `ge5872b6ce` từ checkout WSL riêng. Kết quả inventory của runtime đó không xác nhận Phase 1 cho checkout `feat/tuongtd`. Mốc lookup đến plan, latency staging đến L1-ready và restore đến engine-ready vẫn cần evidence theo scope của T018/T025/T028.
 
+### Hiệu chuẩn đầy đủ bằng một lệnh
+
+`calibrate.sh` đo prefill, đo retrieval cho L1, RESP và mixed, rồi build profile có thể ra quyết định. Script dùng cổng và Redis riêng, tự dừng những gì nó mở. Cần GPU trống.
+
+```bash
+source ~/venvs/lmcache-cost-aware/bin/activate
+CAL_QUANTIZATION=awq bash scripts/cost-aware/calibrate.sh \
+  Qwen/Qwen2.5-7B-Instruct-AWQ build/cost-aware-7b-awq
+```
+
+Truyền `build/cost-aware-7b-awq/profile/profile.json` cho `--cost-aware-profile`. Log khởi động MP phải có `retrieval=calibrated`. `profile/validation.json` ghi sai số holdout của từng tier; tier không đạt bị loại và tiếp tục dùng kế hoạch mặc định. Đo lại khi đổi model, GPU, phiên bản vLLM, chunk size hoặc adapter L2.
+
 ### Bằng chứng estimator và decision offline
 
 Chạy ở checkout `fab5689b` cùng thay đổi Phase 3–4, trong venv Python 3.12

@@ -18,6 +18,7 @@ from typing import Any
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -56,6 +57,48 @@ class PrefetchService:
         self._engine = engine
         self._jobs = WarmPrefetchJobs()
 
+    def resolve_keys(
+        self, model_name: str, world_size: int, token_ids: list[int], cache_salt: str
+    ) -> list[ObjectKey]:
+        """Return every object key that stores a token sequence's whole chunks.
+
+        Raises:
+            InvalidRequest: token cap exceeded or an invalid key field.
+            Unavailable: no layout registered for the model.
+        """
+        rows = self._key_groups(model_name, world_size, token_ids, cache_salt, None)
+        return [key for row in rows for key in row.keys]
+
+    def _key_groups(
+        self,
+        model_name: str,
+        world_size: int,
+        token_ids: list[int],
+        cache_salt: str,
+        tags: Mapping[str, str] | None,
+    ) -> list[GroupedObjectKeys]:
+        """Expand a token sequence into key rows, or none below one chunk."""
+        group_layout_descs, attn_desc, shard_replication_desc = self._registered_descs(
+            model_name, world_size
+        )
+        registry = self._engine.context.layout_desc_registry
+        try:
+            chunk_hashes = hash_token_ids(
+                registry.get_token_hasher(model_name, world_size), token_ids
+            )
+            if not chunk_hashes:
+                return []
+            return ipc_key_to_grouped_object_keys(
+                lookup_ipc_key(model_name, world_size, cache_salt, tags=tags),
+                chunk_hashes,
+                list(range(attn_desc.num_object_groups)),
+                group_layout_descs,
+                attn_desc,
+                shard_replication_desc,
+            )
+        except ValueError as exc:
+            raise InvalidRequest(str(exc)) from None
+
     def submit(
         self,
         model_name: str,
@@ -79,30 +122,15 @@ class PrefetchService:
             Unavailable: no layout registered for the model (not on this node).
         """
         _check_direction(source_tier, target_tier)
-        group_layout_descs, attn_desc, shard_replication_desc = self._registered_descs(
-            model_name, world_size
+        key_groups = self._key_groups(
+            model_name, world_size, token_ids, cache_salt, tags
         )
-        registry = self._engine.context.layout_desc_registry
-        try:
-            chunk_hashes = hash_token_ids(
-                registry.get_token_hasher(model_name, world_size), token_ids
-            )
-            if not chunk_hashes:
-                return {"chunks": 0, "status": "noop"}
-            key_groups = ipc_key_to_grouped_object_keys(
-                lookup_ipc_key(model_name, world_size, cache_salt, tags=tags),
-                chunk_hashes,
-                list(range(attn_desc.num_object_groups)),
-                group_layout_descs,
-                attn_desc,
-                shard_replication_desc,
-            )
-        except ValueError as exc:
-            raise InvalidRequest(str(exc)) from None
+        if not key_groups:
+            return {"chunks": 0, "status": "noop"}
         request_id = self._jobs.submit(self._engine.storage_manager, key_groups)
         return {
             "request_id": request_id,
-            "chunks": len(chunk_hashes),
+            "chunks": len(key_groups[0].keys),
             "status": "submitted",
         }
 

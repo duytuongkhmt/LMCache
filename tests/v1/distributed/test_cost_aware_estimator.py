@@ -63,6 +63,10 @@ def test_profile_to_decision(
     )
     assert estimate.avoided_prefill_ms == 2
     assert estimate.incremental_retrieval_ms == incremental_ms
+    recompute, remaining = estimate.recompute_prefill_ms, estimate.remaining_prefill_ms
+    assert recompute is not None and remaining is not None
+    assert recompute - remaining == estimate.avoided_prefill_ms
+    assert (estimate.l2_ready_ms, estimate.gpu_ready_ms) == (l2_ms, gpu_ms)
     assert estimate.net_benefit_ms == 2 - incremental_ms
     result = decide(estimate)
     assert result.action is action

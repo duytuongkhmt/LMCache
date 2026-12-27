@@ -43,9 +43,10 @@ def _make_ctx(wait_result=True, found=None):
 
 def _make_module(ctx):
     # Bypass __init__ (which wires up otel metrics needing a full context); the
-    # handler methods only touch _ctx, _prefetch_jobs, and _prefetch_job_lock.
+    # handler methods only touch the attributes set below.
     module = object.__new__(LookupModule)
     module._ctx = ctx
+    module._cost_aware_enabled = False
     module._prefetch_jobs = {}
     module._prefetch_job_lock = threading.Lock()
     return module
@@ -83,7 +84,9 @@ def test_wait_prefetch_status_returns_count_and_consumes_job():
     # later reconstruct which keys the prefetch read-locked.
     ctx.session_manager.get_or_create.assert_called_once_with("req", token_hasher)
     session = ctx.session_manager.get_or_create.return_value
-    session.record_prefetch_result.assert_called_once_with(4, (0,), {})
+    session.record_prefetch_result.assert_called_once_with(
+        4, (0,), {}, cost_aware_publication=None
+    )
 
 
 def test_wait_prefetch_status_timeout_returns_none_and_keeps_job():

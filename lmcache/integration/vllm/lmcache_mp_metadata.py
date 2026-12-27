@@ -11,6 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
+from vllm.v1.request import RequestStatus
 from vllm.v1.utils import ConstantList
 
 try:
@@ -140,6 +141,9 @@ class LMCacheMPRequestTracker:
 
     mm_adjusted_prompt_ids: list[int] = field(default_factory=list)
 
+    # Whether the prompt carries neither multimodal inputs nor embeddings.
+    is_plain_text: bool = True
+
     # Packed prefix of the logical token sequence, grown in place. A request
     # emits one op per scheduler step, so repacking the whole sequence each
     # time would put the context length back on the scheduler's critical path.
@@ -183,6 +187,7 @@ class LMCacheMPRequestTracker:
         self.mm_adjusted_prompt_ids = []
         mm_hashes, mm_positions = extract_mm_features(request)
         prompt_embeds = getattr(request, "prompt_embeds", None)
+        self.is_plain_text = not mm_hashes and prompt_embeds is None
         if (mm_hashes and mm_positions) or prompt_embeds is not None:
             prompt_token_ids = request.prompt_token_ids
             if prompt_token_ids is None:
@@ -212,6 +217,22 @@ class LMCacheMPRequestTracker:
                 LMCacheMPRequestState.READY,
                 LMCacheMPRequestState.BYPASS_LMCACHE,
             )
+        )
+
+    def is_first_text_prefill(self) -> bool:
+        """Return whether vLLM is about to prefill this plain text prompt first.
+
+        False once the request was preempted or produced a token, and for
+        streaming-input, multimodal, prompt-embedding and LoRA requests, whose
+        prefill cost an offline text profile does not describe.
+        """
+        request = self._request
+        return (
+            request.status == RequestStatus.WAITING
+            and not request.resumable
+            and len(self.all_token_ids) == self.num_prompt_tokens
+            and self.is_plain_text
+            and request.lora_request is None
         )
 
     def is_ready_for_retrieving(self) -> bool:

@@ -482,6 +482,7 @@ class InFlightPrefetchRequest:
     allowed_l2_memory_tags: frozenset[MemoryTags] | None
     cost_aware_context: CostAwareLookupContext | None = None
     cost_aware_action: Action | None = None
+    cost_aware_key: RetrievalKey | None = None
     cost_aware_probe_started_ns: int | None = None
     cost_aware_staging_started_ns: int | None = None
     cost_aware_payload_bytes: int = 0
@@ -1418,6 +1419,16 @@ class PrefetchController(StorageControllerInterface):
             if not completed:
                 self._release_all_locks(request)
 
+    @property
+    def cost_aware(self) -> CostAwareRuntime | None:
+        """The evaluator applied to eligible lookups, or None when disabled."""
+        return self._cost_aware
+
+    @cost_aware.setter
+    def cost_aware(self, runtime: CostAwareRuntime) -> None:
+        # Immutable, so one reference assignment swaps it between decisions.
+        self._cost_aware = runtime
+
     def _evaluate_cost_aware(
         self,
         runtime: CostAwareRuntime,
@@ -1459,10 +1470,6 @@ class PrefetchController(StorageControllerInterface):
         # Full-hit replay and final-block allocation need connector evidence.
         if hit > end or hit <= a or hit == p:
             return runtime.fallback("unsupported_lookup")
-        snapshot = runtime.prefill.snapshot
-        if snapshot is None:
-            return runtime.fallback(runtime.prefill.reason or "profile_incompatible")
-
         sizes = [
             get_size_bytes(g.layout_desc.shapes, g.layout_desc.dtypes) for g in groups
         ]
@@ -1492,6 +1499,12 @@ class PrefetchController(StorageControllerInterface):
             l2_byte_bucket=l2_bytes,
             restore_byte_bucket=restore_bytes,
         )
+        request.cost_aware_key = key
+        snapshot = runtime.prefill.snapshot
+        if snapshot is None:
+            return runtime.fallback(runtime.prefill.reason or "profile_incompatible")
+        if not runtime.supports_model(context.model_name):
+            return runtime.fallback("profile_incompatible")
         return runtime.evaluate(
             Candidate(p, a, hit, min(hit, p - 1), snapshot.fingerprint, key)
         )
@@ -1560,6 +1573,7 @@ class PrefetchController(StorageControllerInterface):
                     selected, _ = fold_unfold_grouped(planned.to_list(), windows)
                     estimate = decision.estimate
                     retrieval_ms = estimate.incremental_retrieval_ms
+                    key = request.cost_aware_key
                     bus.publish(
                         Event(
                             EventType.COST_AWARE_DECISION,
@@ -1578,12 +1592,29 @@ class PrefetchController(StorageControllerInterface):
                                 "profileId": estimate.profile_id,
                                 "avoidedPrefillMs": estimate.avoided_prefill_ms,
                                 "incrementalRetrievalMs": retrieval_ms,
+                                "recomputePrefillMs": estimate.recompute_prefill_ms,
+                                "remainingPrefillMs": estimate.remaining_prefill_ms,
+                                "stagingMs": estimate.l2_ready_ms,
+                                "engineLoadMs": estimate.gpu_ready_ms,
                                 "foundTokens": found * context.chunk_size,
                                 "selectedTokens": (
                                     0
                                     if decision.action is Action.RECOMPUTE
                                     else selected * context.chunk_size
                                 ),
+                                "tier": key.tier if key else None,
+                                "l2Adapters": (
+                                    ",".join(key.l2_adapters) if key else None
+                                ),
+                                "candidateL2Bytes": (
+                                    key.l2_byte_bucket if key else None
+                                ),
+                                "candidateRestoreBytes": (
+                                    key.restore_byte_bucket if key else None
+                                ),
+                                "layout": key.layout if key else None,
+                                "transferPath": key.transfer_path if key else None,
+                                "loadClass": key.load_class if key else None,
                             },
                         )
                     )

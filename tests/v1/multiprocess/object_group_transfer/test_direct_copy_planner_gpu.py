@@ -138,6 +138,9 @@ def _make_context(name: str) -> tuple[GPUCacheContext, list[torch.Tensor]]:
     )
     assert ctx.get_engine_kv_format(0) == expected_fmt
     build_dma_contexts(ctx, no_l1)
+    # The random fill runs on the default stream; finish it before a transfer
+    # reads the tensors on the context's stream.
+    torch_dev.synchronize()
     return ctx, tensors
 
 

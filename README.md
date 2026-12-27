@@ -101,6 +101,105 @@ For more setup options and examples, see:
 - [Production Deployment](https://docs.lmcache.ai/mp/deployment.html)
 - [FAQ](https://docs.lmcache.ai/community/faq.html) (also in [简体中文](https://docs.lmcache.ai/zh_CN/community/faq.html))
 
+## Cost-Aware KV Reuse (this fork)
+
+This fork adds an opt-in policy to the multiprocess (MP) server. When a lookup finds KV in L1 or L2, LMCache compares the prefill time it would save with the time needed to load it, and loads only when the gain is large enough:
+
+```text
+avoided prefill = full prefill - remaining prefill
+retrieval cost  = L2 to L1 staging + L1 to GPU load
+net benefit     = avoided prefill - retrieval cost
+```
+
+| Decision | When | What happens |
+|---|---|---|
+| `load` | Net benefit > margin | KV is loaded from L1 or L2 |
+| `recompute` | Net benefit <= margin | The hit is declined and vLLM prefills |
+| `miss` | No reusable prefix was found | vLLM prefills |
+| `fallback` | The costs cannot be compared | The default LMCache plan is used |
+
+No decision is emitted when vLLM's own prefix cache already holds every full chunk. The costs come from a profile measured on your GPU, never from guesses: a prompt or KV size outside the measured range falls back.
+
+### Run it
+
+The commands below were used on Ubuntu 24.04 (WSL2) with vLLM 0.29.0, Redis on port 6379 and an 8 GB RTX 5050. Run them from the repository root, in an environment that has vLLM and the LMCache dependencies.
+
+**1. Measure a profile once.** The GPU must be free. The script uses its own ports and Redis, and `OUTPUT_DIR` must not exist yet.
+
+```bash
+CAL_QUANTIZATION=awq bash scripts/cost-aware/calibrate.sh \
+  Qwen/Qwen2.5-7B-Instruct-AWQ build/cost-aware-7b-awq
+```
+
+The profile is valid for 30 days. Measure again after changing the model, GPU, vLLM version, chunk size or L2 adapter.
+
+**2. Start LMCache.**
+
+```bash
+export PYTHONPATH=$PWD
+python -m lmcache.cli.main server \
+  --host 127.0.0.1 --port 5555 \
+  --http-host 127.0.0.1 --http-port 8080 \
+  --l1-size-gb 4 --eviction-policy LRU --chunk-size 64 \
+  --supported-transfer-mode lmcache_driven \
+  --l2-adapter '{"type":"resp","host":"127.0.0.1","port":6379,"num_workers":8}' \
+  --cost-aware-kv-reuse \
+  --cost-aware-safety-margin-ms 1 \
+  --cost-aware-profile $PWD/build/cost-aware-7b-awq/profile/profile.json
+```
+
+The startup log must show `status=loaded` and `retrieval=calibrated`. Otherwise every hit falls back.
+
+**3. Start vLLM in a second terminal.**
+
+```bash
+export PYTHONPATH=$PWD
+VLLM_SERVER_DEV_MODE=1 VLLM_USE_V2_MODEL_RUNNER=0 \
+python -m vllm.entrypoints.cli.main serve Qwen/Qwen2.5-7B-Instruct-AWQ \
+  --port 8000 --quantization awq \
+  --gpu-memory-utilization 0.80 --kv-cache-memory-bytes 268435456 \
+  --max-model-len 4096 --max-num-seqs 4 \
+  --enforce-eager --enable-prefix-caching \
+  --enable-prompt-tokens-details --disable-hybrid-kv-cache-manager \
+  --kv-transfer-config '{"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"lmcache.mp.host":"127.0.0.1","lmcache.mp.port":5555}}'
+```
+
+`VLLM_SERVER_DEV_MODE=1` exposes the reset endpoint used below. Keep it off on servers that others can reach.
+
+### Reproduce each decision
+
+1. **`miss`**: send a new prompt of at least 65 tokens.
+2. **`load`**: wait two seconds, run `curl -X POST http://127.0.0.1:8000/reset_prefix_cache` until it returns `{"success":true}`, then send the same prompt again.
+3. **`recompute`**: restart both servers with `--cost-aware-safety-margin-ms 100`, then send a stored prompt of about 100 tokens again.
+4. **`fallback`**: restart both servers without `--cost-aware-profile`, then send a stored prompt again.
+
+### Observe it
+
+- `GET http://127.0.0.1:8080/metrics` has totals and timings under `lmcache_mp_cost_aware_*`. See [METRICS.md](docs/design/v1/mp_observability/METRICS.md).
+- `GET http://127.0.0.1:8080/telemetry/cost-aware/events` has each decision with its reason and cost terms. See [EVENTS.md](docs/design/v1/mp_observability/EVENTS.md).
+
+### Refresh the profile
+
+KV loading costs drift with the network and storage. Re-measure them on the running servers, without a restart:
+
+```bash
+curl -X POST http://127.0.0.1:8080/cost-aware/profile/refresh \
+  -H 'Content-Type: application/json' -d '{"vllm_url":"http://127.0.0.1:8000"}'
+curl http://127.0.0.1:8080/cost-aware/profile
+```
+
+This takes about a minute, resets the vLLM prefix cache and clears L1, so keep other traffic away. vLLM needs
+`VLLM_SERVER_DEV_MODE=1`. Prefill costs and the expiry date are kept; run `calibrate.sh` again after the profile
+expires or the GPU, model or vLLM version changes.
+
+### Status and limits
+
+- With a 1 ms margin on the setup above, every hit in the check run was a `load`, which is also what LMCache does by default. A speedup over the default policy has not been shown yet.
+- Costs are measured one request at a time and can be off under concurrent load.
+- Image, LoRA and preempted requests fall back.
+
+The design is described in [cost-aware-kv-reuse.md](docs/design/v1/distributed/storage_controllers/cost-aware-kv-reuse.md). The policy lives in [lmcache/v1/distributed/cost_aware](lmcache/v1/distributed/cost_aware).
+
 ## Contributing
 We welcome and value contributions and collaborations. Join us in improving LMCache. Check out the [Contributing Guide](https://docs.lmcache.ai/developer_guide/contributing.html) or join our [Slack community](https://join.slack.com/t/lmcacheworkspace/shared_invite/zt-3zxjao8h0-lRfBfnLqbALOtLsWn2ITxA) to get started.
 

@@ -33,15 +33,16 @@ sys.path.insert(0, str(ROOT))
 
 # First Party
 from lmcache.v1.distributed.cost_aware.profile import (  # noqa: E402
+    GRID_COMPUTED_CACHED,
     SCHEMA_VERSION,
     Cell,
     finite_cost,
     interpolation_regions,
     runtime_fingerprint,
+    triangle_regions,
 )
 
 BLOCK_SIZE = 16
-KV_BYTES = 268435456
 SERVED_MODEL = "prefill-profile"
 PREFILL = "vllm:request_prefill_time_seconds"
 COMPUTED = "vllm:request_prefill_kv_computed_tokens"
@@ -58,7 +59,34 @@ def _save_json(path: Path, data: dict) -> None:
     )
 
 
+def _computed_grid(args: Namespace) -> tuple[set[Cell], set[Cell]]:
+    """Cross computed and cached token counts within the context window.
+
+    The holdout sits near each triangle's centroid, with its cached prefix
+    aligned to a block.
+    """
+    computed = {int(value) for value in args.computed_tokens.split(",")}
+    cached = {int(value) for value in args.cached_tokens.split(",")}
+    if min(computed) < 1 or min(cached) < 0 or any(a % BLOCK_SIZE for a in cached):
+        raise ValueError("cached tokens must align to a block; computed must be >= 1")
+    train = {
+        (n + a, a) for n in computed for a in cached if n + a <= args.max_prompt_tokens
+    }
+    holdout = set()
+    for region in triangle_regions(train):
+        a = sum(a for _, a in region.corners) // (3 * BLOCK_SIZE) * BLOCK_SIZE
+        n = sum(p - a_ for p, a_ in region.corners) // 3
+        if not region.strictly_contains(n + a, a):
+            raise ValueError(f"grid too fine for a holdout in {region.corners}")
+        holdout.add((n + a, a))
+    if not holdout:
+        raise ValueError("grid needs at least two computed and two cached sizes")
+    return train, holdout
+
+
 def _grid(args: Namespace) -> tuple[set[Cell], set[Cell]]:
+    if args.computed_tokens:
+        return _computed_grid(args)
     lengths = sorted({int(value) for value in args.prompt_lengths.split(",")})
     ratios = {Decimal(value) for value in args.apc_ratios.split(",")}
     if min(lengths) < 1 or any(
@@ -297,14 +325,15 @@ def _collect(args: Namespace, train: set[Cell], holdout: set[Cell]) -> int:
         "127.0.0.1",
         "--dtype",
         "float16",
+        *(("--quantization", args.quantization) if args.quantization else ()),
         "--kv-cache-dtype",
         "auto",
         "--tensor-parallel-size",
         "1",
         "--kv-cache-memory-bytes",
-        str(KV_BYTES),
+        str(args.kv_cache_bytes),
         "--gpu-memory-utilization",
-        "0.65",
+        str(args.gpu_memory_utilization),
         "--block-size",
         str(BLOCK_SIZE),
         "--prefix-match-unit",
@@ -353,7 +382,8 @@ def _collect(args: Namespace, train: set[Cell], holdout: set[Cell]) -> int:
         "profiler_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "block_size": BLOCK_SIZE,
         "chunk_size": 64,
-        "gpu_kv_bytes": KV_BYTES,
+        "gpu_kv_bytes": args.kv_cache_bytes,
+        "quantization": args.quantization,
         "concurrency": args.concurrency,
         "load_class": "isolated_same_cell_bursts",
         "prefill_policy": "chunked_prefill_eager",
@@ -362,7 +392,7 @@ def _collect(args: Namespace, train: set[Cell], holdout: set[Cell]) -> int:
         "transfer_path": "none",
         "tier": "gpu_apc",
         "adapter": "none",
-        "gpu_memory_utilization": 0.65,
+        "gpu_memory_utilization": args.gpu_memory_utilization,
         "max_model_len": max_length,
     }
     run = {
@@ -372,6 +402,7 @@ def _collect(args: Namespace, train: set[Cell], holdout: set[Cell]) -> int:
         "runtime": runtime,
         "fingerprint": runtime_fingerprint(runtime),
         "started_at_utc": _utc(),
+        **({"grid": GRID_COMPUTED_CACHED} if args.computed_tokens else {}),
         "train_cells": sorted(train),
         "holdout_cells": sorted(holdout),
         "argv": command,
@@ -394,7 +425,7 @@ def _collect(args: Namespace, train: set[Cell], holdout: set[Cell]) -> int:
             ) as server,
         ):
             try:
-                deadline = time.monotonic() + 120
+                deadline = time.monotonic() + args.startup_timeout
                 while True:
                     if server.poll() is not None or time.monotonic() >= deadline:
                         raise ValueError(f"vLLM startup failed, see {log_path}")
@@ -461,6 +492,17 @@ def main() -> int:
     parser.add_argument("--revision", required=True)
     parser.add_argument("--prompt-lengths", default="256,512")
     parser.add_argument("--apc-ratios", default="0,0.25,0.5")
+    parser.add_argument(
+        "--computed-tokens",
+        help="Uncached token counts to cross with --cached-tokens. Replaces "
+        "--prompt-lengths/--apc-ratios and covers nearly complete prefixes.",
+    )
+    parser.add_argument("--cached-tokens", default="0,256,512,1024,2048")
+    parser.add_argument("--max-prompt-tokens", type=int, default=4095)
+    parser.add_argument("--quantization")
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.65)
+    parser.add_argument("--kv-cache-bytes", type=int, default=268435456)
+    parser.add_argument("--startup-timeout", type=float, default=120)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--concurrency", type=int, default=1)

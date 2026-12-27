@@ -411,7 +411,8 @@ own skipped tokens).
 There is no configuration knob: the direct path is taken whenever it can be.
 `batch_memcpy_available` reports the build- and driver-level support, resolved
 once at import (`execute_direct_copy_transfer` exported, `batch_memcpy_supported()`
-true), and `direct_transfer_supported` then checks the run of host-memory
+true, and not WSL2, where the batched copy faults on the `cudaHostRegister`'d
+memory that backs L1), and `direct_transfer_supported` then checks the run of host-memory
 chunks itself -- host block ids present, and every
 kernel group of the object group on an eligible layout with a per-layer block
 of at least 32 KB. Anything unmet falls back to `kernel`; an ineligible layout

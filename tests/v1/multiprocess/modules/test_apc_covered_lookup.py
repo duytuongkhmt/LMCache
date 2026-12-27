@@ -54,6 +54,7 @@ class _FakeRequest:
         from vllm.v1.request import RequestStatus
 
         self.request_id = "req-covered"
+        self.resumable = False
         self.status = RequestStatus.WAITING
         self.cache_salt = ""
         self.lora_request = None

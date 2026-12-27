@@ -65,6 +65,10 @@ pytestmark = [
             "cudaMemcpyBatchAsync unavailable (needs CUDA >= 12.8 or ROCm/HIP >= 7.15)"
         ),
     ),
+    pytest.mark.skipif(
+        not gpu_dma_module.batch_memcpy_available(),
+        reason="The direct copy path is off on this platform (WSL2)",
+    ),
 ]
 
 H2D = lmcache_native.TransferDirection.H2D

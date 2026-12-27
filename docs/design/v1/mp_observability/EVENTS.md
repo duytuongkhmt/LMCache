@@ -15,6 +15,8 @@ these events see [METRICS.md](METRICS.md).
 | `COST_AWARE_DECISION` | `prefetchRequestId`, `startToken`, `endToken`, `lookupStartedNs`, `planReadyNs`, `decisionNs`, `foundTokens`, `selectedTokens` | `int` |
 | | `externalRequestId`, `action`, `reason` | `str` |
 | | `probeStartedNs`, `profileId`, `marginMs`, `avoidedPrefillMs`, `incrementalRetrievalMs` | Nullable `int`, `str`, and `float` values |
+| | `recomputePrefillMs`, `remainingPrefillMs`, `stagingMs`, `engineLoadMs` | Nullable `float`: the terms of the estimate. `avoidedPrefillMs` = recompute − remaining; `incrementalRetrievalMs` = staging + engine load |
+| | `tier`, `l2Adapters`, `candidateL2Bytes`, `candidateRestoreBytes`, `layout`, `transferPath`, `loadClass` | Nullable `str` and `int` values. The retrieval path being priced, null when no candidate was formed |
 | `COST_AWARE_SETTLED` | `prefetchRequestId`, `payloadLogicalBytes`, `outcome` | `int`, `int`, `str` |
 | | `stagingStartedNs`, `l1ReadyNs` | Optional `int`, emitted for successful L2 staging |
 | `COST_AWARE_PUBLICATION` | `prefetchRequestId`, `publishedTokens`, `boundaryToken`, `l2Tokens` | `int` |

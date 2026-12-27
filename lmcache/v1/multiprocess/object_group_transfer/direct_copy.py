@@ -7,6 +7,7 @@ no block transfer kernel. See
 
 # Standard
 from typing import Any, Sequence
+import os
 
 # First Party
 from lmcache import device_ops
@@ -22,19 +23,36 @@ from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
-# Whether the copy engine can run the direct transfer at all: the compiled
-# extension exports ``execute_direct_copy_transfer`` (built against CUDA >=
-# 12.8 or HIP >= 7.15) and ``cudaMemcpyBatchAsync`` / ``hipMemcpyBatchAsync``
-# is usable on this runtime and driver (on ROCm, only when opted in via
-# ``LMCACHE_ROCM_ENABLE_BATCH_MEMCPY``). Resolved once -- ``device_ops`` is
-# native-bound during ``import lmcache``, before this module is imported.
-# ``batch_memcpy_supported`` and ``direct_copy_format_supported`` are
-# native-only and exported together with ``execute_direct_copy_transfer``, so
-# the ``hasattr`` check guards them.
-_HAS_BATCH_MEMCPY_ASYNC: bool = (
-    hasattr(device_ops, "execute_direct_copy_transfer")
-    and device_ops.batch_memcpy_supported()
-)
+
+
+def _resolve_batch_memcpy() -> bool:
+    """Return whether the copy engine can run the direct transfer at all.
+
+    The compiled extension must export ``execute_direct_copy_transfer`` (built
+    against CUDA >= 12.8 or HIP >= 7.15) and ``cudaMemcpyBatchAsync`` /
+    ``hipMemcpyBatchAsync`` must be usable on this runtime and driver (on ROCm,
+    only when opted in via ``LMCACHE_ROCM_ENABLE_BATCH_MEMCPY``).
+    ``batch_memcpy_supported`` and ``direct_copy_format_supported`` are
+    native-only and exported together with ``execute_direct_copy_transfer``, so
+    the ``hasattr`` check guards them.
+    """
+    if not (
+        hasattr(device_ops, "execute_direct_copy_transfer")
+        and device_ops.batch_memcpy_supported()
+    ):
+        return False
+    if os.path.exists("/dev/dxg"):
+        # WSL2: the batched copy faults (illegal memory access) on host memory
+        # from cudaHostRegister, which backs L1. It cannot be probed: the fault
+        # is asynchronous and leaves the CUDA context unusable.
+        logger.info("WSL2 detected; using the block transfer kernel for KV copies")
+        return False
+    return True
+
+
+# Resolved once -- ``device_ops`` is native-bound during ``import lmcache``,
+# before this module is imported.
+_HAS_BATCH_MEMCPY_ASYNC: bool = _resolve_batch_memcpy()
 # Layout and geometry rejections already logged, so a model whose KV cache
 # never qualifies logs once instead of once per request.
 _direct_copy_logged_rejections: set[str] = set()

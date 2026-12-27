@@ -1357,6 +1357,7 @@ def test_block_allocation_records_carry_key_token_ids(
             num_prompt_tokens=len(prompt),
             mm_features=[image] if multimodal else [],
             status=RequestStatus.WAITING,
+            resumable=False,
             num_computed_tokens=0,
             kv_transfer_params=None,
         ),

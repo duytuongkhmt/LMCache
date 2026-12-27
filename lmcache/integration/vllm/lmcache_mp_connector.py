@@ -2452,6 +2452,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         request_configs: dict[str, Any] = {
             **(tracker.request_configs or {}),
             "lmcache.hint.engine_computed_tokens": num_computed_tokens,
+            "lmcache.hint.first_prefill": tracker.is_first_text_prefill(),
         }
         if self._save_unfull_chunk:
             # Unfull-chunk boundaries lie on this grid, so the server probes

@@ -16,15 +16,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 # First Party
 from lmcache.v1.distributed.cost_aware.profile import (  # noqa: E402
+    ENGINE_SCOPE,
+    GRID_COMPUTED_CACHED,
     MAX_HOLDOUT_RELATIVE_ERROR,
     PREFILL_SCOPE,
     PREFILL_SOURCE,
     SCHEMA_VERSION,
+    STAGING_SCOPE,
     Cell,
+    RetrievalPath,
+    TriangleRegion,
     finite_cost,
+    holdout_error,
     interpolation_regions,
+    model_identity,
     parse_utc,
+    retrieval_costs,
+    retrieval_path,
     runtime_fingerprint,
+    triangle_regions,
     valid_cell,
 )
 
@@ -114,6 +124,107 @@ def _summarize(cell: Cell, values: list[float]) -> dict:
     }
 
 
+def _path_fields(path: RetrievalPath) -> dict:
+    return {
+        "tier": path.tier,
+        "transfer_path": path.transfer_path,
+        "adapter": path.adapter,
+        "layout": path.layout,
+        "load_class": path.load_class,
+    }
+
+
+def _retrieval(data: dict, runtime: dict) -> tuple[list[dict], list[dict], list[dict]]:
+    """Return curve rows, passing holdouts and every holdout result.
+
+    Mixed-tier hits run the same stages as L2 hits with fewer staged bytes, so
+    they reuse the L2 curve once their own holdout confirms it. A path whose
+    holdout fails is left out, and its candidates keep the default plan.
+    """
+    if (
+        data["schema_version"] != SCHEMA_VERSION
+        or data["data_kind"] not in ("fixture", "measured")
+        or data["capture_complete"] is not True
+        or model_identity(data["runtime"]["model"]) != model_identity(runtime["model"])
+        or data["runtime"]["vllm_version"] != runtime["vllm_version"]
+    ):
+        raise ValueError("retrieval capture does not match the prefill run")
+    if parse_utc(data["finished_at_utc"]) > datetime.now(timezone.utc):
+        raise ValueError("retrieval observations are in the future")
+    groups: dict[tuple[RetrievalPath, str, int, int], list[dict]] = defaultdict(list)
+    for sample in data["samples"]:
+        if sample["status"] != "accepted" or sample["phase"] == "warmup":
+            continue
+        if not finite_cost(sample["staging_ms"]) or not finite_cost(
+            abs(sample["retrieval_ms"])
+        ):
+            raise ValueError("invalid retrieval sample")
+        key = (
+            retrieval_path(sample),
+            sample["phase"],
+            sample["l2_bytes"],
+            sample["restore_bytes"],
+        )
+        groups[key].append(sample)
+
+    rows: list[dict] = []
+    for (path, phase, l2_bytes, restore_bytes), samples in sorted(
+        groups.items(), key=lambda item: str(item[0])
+    ):
+        if phase != "train":
+            continue
+        # TTFT noise can push a small stage below zero; a cost cannot be.
+        engine = max(0.0, median(s["retrieval_ms"] - s["staging_ms"] for s in samples))
+        stages = [(ENGINE_SCOPE, restore_bytes, engine)]
+        if path.tier != "l1":
+            staging = median(s["staging_ms"] for s in samples)
+            stages.append((STAGING_SCOPE, l2_bytes, staging))
+        for scope, size, elapsed in stages:
+            rows.append(
+                {
+                    **_path_fields(path),
+                    "scope": scope,
+                    "source": "paired_client_ttft_and_mp_telemetry",
+                    "byte_bucket": size,
+                    "elapsed_ms": elapsed,
+                    "overlap_ms": 0.0,
+                    "count": len(samples),
+                }
+            )
+    rows += [{**row, "tier": "mixed"} for row in rows if row["tier"] == "l2"]
+
+    costs = retrieval_costs(rows)
+    results = []
+    for (path, phase, l2_bytes, restore_bytes), samples in groups.items():
+        if phase != "holdout":
+            continue
+        observed = max(0.0, median(s["retrieval_ms"] for s in samples))
+        predicted = costs.lookup(path, l2_bytes, restore_bytes)
+        error = None if predicted is None else holdout_error(sum(predicted), observed)
+        results.append(
+            {
+                **_path_fields(path),
+                "l2_bytes": l2_bytes,
+                "restore_bytes": restore_bytes,
+                "observed_ms": observed,
+                "predicted_ms": None if predicted is None else sum(predicted),
+                "relative_error": error,
+                "max_relative_error": MAX_HOLDOUT_RELATIVE_ERROR,
+                "count": len(samples),
+                "passed": error is not None and error <= MAX_HOLDOUT_RELATIVE_ERROR,
+            }
+        )
+    verdicts: dict[RetrievalPath, list[bool]] = defaultdict(list)
+    for result in results:
+        verdicts[retrieval_path(result)].append(result["passed"])
+    approved = {path for path, passed in verdicts.items() if all(passed)}
+    return (
+        [row for row in rows if retrieval_path(row) in approved],
+        [row for row in results if retrieval_path(row) in approved],
+        results,
+    )
+
+
 def _write_json(path: Path, content: dict) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(
@@ -122,13 +233,20 @@ def _write_json(path: Path, content: dict) -> None:
     temporary.replace(path)
 
 
-def _build(raw: Path, holdout: Path, valid_until: str, output: Path) -> int:
+def _build(
+    raw: Path,
+    holdout: Path,
+    valid_until: str,
+    output: Path,
+    retrieval: Path | None = None,
+) -> int:
     raw_bytes = raw.read_bytes()
     holdout_bytes = holdout.read_bytes()
     train, validation = json.loads(raw_bytes), json.loads(holdout_bytes)
     runtime = train["runtime"]
     if (
         any(train[k] != validation[k] for k in RUN_FIELDS)
+        or train.get("grid") != validation.get("grid")
         or type(train["schema_version"]) is not int
         or train["schema_version"] != SCHEMA_VERSION
         or train["data_kind"] not in ("fixture", "measured")
@@ -169,20 +287,29 @@ def _build(raw: Path, holdout: Path, valid_until: str, output: Path) -> int:
     cells = {cell: median(values) for cell, values in training.items()}
     approved = []
     results = []
-    for region in interpolation_regions(set(cells)):
+    regions = (
+        triangle_regions(set(cells))
+        if train.get("grid") == GRID_COMPUTED_CACHED
+        else interpolation_regions(set(cells))
+    )
+    for region in regions:
         for point in sorted(held):
             p, a = point
-            if not (
-                region.prompts[0] < p < region.prompts[1]
-                and region.prefixes[0] < a < region.prefixes[1]
-            ):
+            if not region.strictly_contains(p, a):
                 continue
             actual = median(held[point])
             predicted = region.interpolate(cells, p, a)
-            error = abs(predicted - actual) / actual if actual else abs(predicted)
+            error = holdout_error(predicted, actual)
+            shape = (
+                {"corners": region.corners}
+                if isinstance(region, TriangleRegion)
+                else {
+                    "prompt_tokens": region.prompts,
+                    "cached_prefix_tokens": region.prefixes,
+                }
+            )
             row = {
-                "prompt_tokens": region.prompts,
-                "cached_prefix_tokens": region.prefixes,
+                **shape,
                 "holdout": point,
                 "holdout_count": len(held[point]),
                 "holdout_elapsed_ms": actual,
@@ -198,6 +325,16 @@ def _build(raw: Path, holdout: Path, valid_until: str, output: Path) -> int:
     missing_train = sorted(expected_train - training.keys())
     missing_holdout = sorted(expected_holdout - held.keys())
     covered = not missing_train and not missing_holdout and bool(approved)
+    rows: list[dict] = []
+    checks: list[dict] = []
+    retrieval_results: list[dict] = []
+    if retrieval is not None:
+        retrieval_bytes = retrieval.read_bytes()
+        rows, checks, retrieval_results = _retrieval(
+            json.loads(retrieval_bytes), runtime
+        )
+        covered = covered and bool(rows)
+    eligible = covered and bool(rows)
     output.mkdir(parents=True, exist_ok=True)
     _write_json(
         output / "validation.json",
@@ -211,8 +348,9 @@ def _build(raw: Path, holdout: Path, valid_until: str, output: Path) -> int:
             "holdout_results": results,
             "prefill_cell_count": len(training),
             "validated_region_count": len(approved),
-            "enforce_eligible": False,
-            "enforce_reason": "missing_retrieval_coverage",
+            "retrieval_results": retrieval_results,
+            "enforce_eligible": eligible,
+            "enforce_reason": None if eligible else "missing_retrieval_coverage",
         },
     )
     if not covered:
@@ -227,6 +365,11 @@ def _build(raw: Path, holdout: Path, valid_until: str, output: Path) -> int:
             "sha256": hashlib.sha256(holdout_bytes).hexdigest(),
         },
     }
+    if retrieval is not None:
+        inputs["retrieval"] = {
+            "path": str(retrieval.resolve()),
+            "sha256": hashlib.sha256(retrieval_bytes).hexdigest(),
+        }
     identity = {
         "schema_version": SCHEMA_VERSION,
         "inputs": inputs,
@@ -249,8 +392,9 @@ def _build(raw: Path, holdout: Path, valid_until: str, output: Path) -> int:
             },
             "prefill": [_summarize(cell, training[cell]) for cell in sorted(training)],
             "interpolation": approved,
-            "retrieval": [],
-            "enforce_eligible": False,
+            "retrieval": rows,
+            "retrieval_holdout": checks,
+            "enforce_eligible": eligible,
         },
     )
     return 0
@@ -261,6 +405,11 @@ def main() -> int:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--raw", type=Path, required=True)
     parser.add_argument("--holdout", type=Path, required=True)
+    parser.add_argument(
+        "--retrieval",
+        type=Path,
+        help="Capture from profile_retrieval.py. Without it every hit falls back.",
+    )
     parser.add_argument("--valid-until-utc", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
@@ -274,7 +423,13 @@ def main() -> int:
                 raise ValueError(
                     "output already contains a profile; choose a new directory"
                 )
-            return _build(args.raw, args.holdout, args.valid_until_utc, args.output_dir)
+            return _build(
+                args.raw,
+                args.holdout,
+                args.valid_until_utc,
+                args.output_dir,
+                args.retrieval,
+            )
         finally:
             lock_path.unlink()
     except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:

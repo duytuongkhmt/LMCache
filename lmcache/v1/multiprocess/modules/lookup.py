@@ -50,6 +50,15 @@ logger = init_logger(__name__)
 _DEFAULT_LOAD_POLICY = DefaultKVLoadPolicy({})
 
 
+def engine_reports_first_prefill(key: IPCCacheServerKey) -> bool:
+    """Return whether the engine connector marked this lookup as a first prefill.
+
+    Connectors set ``lmcache.hint.first_prefill`` themselves and drop any
+    client-supplied value. A connector that omits it is not verified.
+    """
+    return (key.request_configs or {}).get("lmcache.hint.first_prefill") is True
+
+
 def _key_chunk_hashes(
     hasher: TokenHasher,
     key: IPCCacheServerKey,
@@ -316,6 +325,7 @@ class LookupModule(DiscoverableModule):
                 and build_ctx.mp_config.engine_type == "default"
                 and build_ctx.mp_config.supported_transfer_mode == "lmcache_driven"
             ),
+            verify_first_prefill=engine_reports_first_prefill,
         )
 
     def __init__(

@@ -91,7 +91,9 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         storage_manager=_Storage(),
         get_read_owners=lambda request_id: None,
         event_bus=SimpleNamespace(
-            publish=lambda event: None, publish_on_stream=publish_on_stream
+            publish=lambda event: None,
+            publish_on_stream=publish_on_stream,
+            has_subscribers=lambda event_type: False,
         ),
         resolve_obj_keys=resolve_obj_keys,
     )

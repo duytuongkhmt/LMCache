@@ -57,7 +57,10 @@ from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
     EngineDrivenTransferModule,
 )
-from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.multiprocess.modules.lookup import (
+    LookupModule,
+    engine_reports_first_prefill,
+)
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.transport.request_client import RequestClient
 from tests.v1.distributed.test_cost_aware_profile import profile_file as profile_file
@@ -135,6 +138,9 @@ def make_server(
             seed_end: int = 32,
             read_ttl_seconds: int = 300,
             fail_payload: bool = False,
+            verify: Callable[[IPCCacheServerKey], bool] = (
+                lambda key: key.request_id != "unverified"
+            ),
         ) -> Harness:
             path, fingerprint = profile_file
             profile = load_profile(path, fingerprint=fingerprint)
@@ -215,7 +221,7 @@ def make_server(
             lookup = LookupModule(
                 ctx,
                 cost_aware_enabled=enabled,
-                verify_first_prefill=lambda key: key.request_id != "unverified",
+                verify_first_prefill=verify,
             )
             resources.callback(lookup.close)
             transfer = EngineDrivenTransferModule(ctx)
@@ -289,6 +295,24 @@ def test_l1_lookup_contract(
     server.client.end_session(request_id).result(timeout=TIMEOUT)
     assert server.snapshot()["read_locked_count"] == 0
     assert server.snapshot()["staging_bytes"] == 0
+
+
+@pytest.mark.parametrize("hint,expected", [(True, 0), (False, 32), (None, 32)])
+def test_connector_hint_verifies_first_prefill(
+    make_server: Callable[..., Harness], hint: bool | None, expected: int
+) -> None:
+    """Only an explicit first-prefill hint makes a hit eligible to be declined."""
+    server = make_server(9, verify=engine_reports_first_prefill)
+    key = lookup_key("hinted")
+    assert key.request_configs is not None
+    if hint is not None:
+        key.request_configs["lmcache.hint.first_prefill"] = hint
+    assert server.lookup(key) == expected
+    assert len(server.calibrated) == (1 if hint else 0)
+    if expected:
+        server.client.free_lookup_locks(key, 1).result(timeout=TIMEOUT)
+    server.client.end_session(key.request_id).result(timeout=TIMEOUT)
+    assert server.snapshot()["read_locked_count"] == 0
 
 
 @pytest.fixture
@@ -512,7 +536,9 @@ def test_resp_key_deleted_after_probe_settles_mixed_lookup(
 ) -> None:
     """Publish the surviving prefix when Redis loses a key after EXISTS."""
     entered, release = threading.Event(), threading.Event()
-    server = make_server(0.25, redis_port=redis_port, calibration_gate=(entered, release))
+    server = make_server(
+        0.25, redis_port=redis_port, calibration_gate=(entered, release)
+    )
     assert server.ctx.storage_manager.delete_l1_keys(server.keys[1:]) == (1, 0)
     key = lookup_key("resp-key-deleted")
     try:
@@ -529,9 +555,10 @@ def test_resp_key_deleted_after_probe_settles_mixed_lookup(
     finally:
         release.set()
 
-    assert server.client.wait_prefetch_status(key.request_id, 2).result(
-        timeout=TIMEOUT
-    ) == 16
+    assert (
+        server.client.wait_prefetch_status(key.request_id, 2).result(timeout=TIMEOUT)
+        == 16
+    )
     assert server.snapshot()["staging_bytes"] == 0
     server.client.free_lookup_locks(lookup_key(key.request_id, end=16), 1).result(
         timeout=TIMEOUT
@@ -554,7 +581,9 @@ def test_resp_payload_timeout_then_abort(
 ) -> None:
     """Release an abandoned attempt after the in-flight Redis GET finishes."""
     entered, release = threading.Event(), threading.Event()
-    server = make_server(0.25, redis_port=redis_port, calibration_gate=(entered, release))
+    server = make_server(
+        0.25, redis_port=redis_port, calibration_gate=(entered, release)
+    )
     assert server.ctx.storage_manager.delete_l1_keys(server.keys[1:]) == (1, 0)
     key = lookup_key("resp-payload-timeout")
     redis_cli = ["redis-cli", "-p", str(redis_port)]
@@ -573,9 +602,12 @@ def test_resp_payload_timeout_then_abort(
         while not server.snapshot()["staging_bytes"] and time.monotonic() < deadline:
             time.sleep(0.01)
         assert server.snapshot()["staging_bytes"] > 0
-        assert server.client.wait_prefetch_status(key.request_id, 0.05).result(
-            timeout=TIMEOUT
-        ) is None
+        assert (
+            server.client.wait_prefetch_status(key.request_id, 0.05).result(
+                timeout=TIMEOUT
+            )
+            is None
+        )
         server.client.end_session(key.request_id).result(timeout=TIMEOUT)
     finally:
         release.set()
@@ -595,9 +627,9 @@ def test_resp_payload_timeout_then_abort(
     assert state["prefetch_controller"]["in_flight_request_count"] == 0
     assert state["l1_manager"]["staging_bytes"] == 0
     assert state["l1_manager"]["read_locked_count"] == 0
-    assert server.client.query_prefetch_status(key.request_id).result(
-        timeout=TIMEOUT
-    ) == 0
+    assert (
+        server.client.query_prefetch_status(key.request_id).result(timeout=TIMEOUT) == 0
+    )
     retry = lookup_key("resp-payload-retry")
     assert server.lookup(retry) == 32
     server.client.free_lookup_locks(retry, 1).result(timeout=TIMEOUT)

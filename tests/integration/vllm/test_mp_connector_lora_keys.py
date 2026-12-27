@@ -174,6 +174,7 @@ def test_lookup_carries_the_lora_tag():
     assert lookup["request_configs"] == {
         LORA_TAG_KEY: _documented_tag(ADAPTER_A),
         "lmcache.hint.engine_computed_tokens": 16,
+        "lmcache.hint.first_prefill": False,
     }
 
 

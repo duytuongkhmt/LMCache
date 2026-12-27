@@ -77,6 +77,8 @@ class CostEstimate:
     l2_ready_ms: float | None = None
     gpu_ready_ms: float | None = None
     overlap_ms: float | None = None
+    recompute_prefill_ms: float | None = None
+    remaining_prefill_ms: float | None = None
 
 
 def _valid_candidate(candidate: Candidate) -> bool:
@@ -213,4 +215,6 @@ def estimate_cost(
         l2_ready_ms=retrieval.l2_ready_ms,
         gpu_ready_ms=retrieval.gpu_ready_ms,
         overlap_ms=retrieval.overlap_ms,
+        recompute_prefill_ms=recompute,
+        remaining_prefill_ms=load,
     )

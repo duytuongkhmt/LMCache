@@ -353,6 +353,7 @@ def test_lookup_hint_carries_vllm_prefix_hit() -> None:
             "kv_transfer_params": {
                 "lmcache.skip_load": True,
                 "lmcache.hint.engine_computed_tokens": 999,
+                "lmcache.hint.first_prefill": "client",
             },
         },
     )
@@ -370,7 +371,28 @@ def test_lookup_hint_carries_vllm_prefix_hit() -> None:
     assert connector.get_num_new_matched_tokens(request, 16) == (None, True)
     assert scheduler_adapter.maybe_submit_lookup_request.call_args.kwargs[
         "request_configs"
-    ] == {"lmcache.skip_load": True, "lmcache.hint.engine_computed_tokens": 16}
+    ] == {
+        "lmcache.skip_load": True,
+        "lmcache.hint.engine_computed_tokens": 16,
+        "lmcache.hint.first_prefill": True,
+    }
+
+
+def test_only_a_fresh_text_prompt_is_a_first_prefill() -> None:
+    """Preempted, resumable, decoding and multimodal requests are excluded."""
+    assert LMCacheMPRequestTracker(_FakeRequest([1, 2])).is_first_text_prefill()
+
+    preempted = _FakeRequest([1, 2])
+    preempted.status = RequestStatus.PREEMPTED
+    resumable = _FakeRequest([1, 2])
+    resumable.resumable = True
+    decoding = _FakeRequest([1, 2])
+    decoding.append_decode_token(3)
+    multimodal = _make_mm_request(
+        [1, IMAGE_PLACEHOLDER_ID], identifier="0xabcd", offset=1, length=1
+    )
+    for request in (preempted, resumable, decoding, multimodal):
+        assert not LMCacheMPRequestTracker(request).is_first_text_prefill()
 
 
 def test_recurrent_lookup_reserves_final_prompt_token() -> None:
@@ -395,7 +417,10 @@ def test_recurrent_lookup_reserves_final_prompt_token() -> None:
         request.request_id,
         packed_token_ids=pack_token_ids(range(128)),
         cache_salt="",
-        request_configs={"lmcache.hint.engine_computed_tokens": 0},
+        request_configs={
+            "lmcache.hint.engine_computed_tokens": 0,
+            "lmcache.hint.first_prefill": True,
+        },
         reserve_last_token=True,
         include_unfull_chunk=False,
         start=0,

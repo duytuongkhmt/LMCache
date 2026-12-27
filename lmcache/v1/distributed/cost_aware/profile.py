@@ -17,7 +17,18 @@ SCHEMA_VERSION = 1
 PREFILL_SCOPE = "first_scheduled_to_first_output_token"
 PREFILL_SOURCE = "vllm_sse_verified_by_histogram"
 MAX_HOLDOUT_RELATIVE_ERROR = 0.5
+GRID_COMPUTED_CACHED = "computed_cached"
+STAGING_SCOPE = "plan_ready_to_l1_ready"
+ENGINE_SCOPE = "l1_ready_to_first_token_over_apc"
+NO_ADAPTER = "none"
 Cell = tuple[int, int]
+_SNAPSHOT_PATH = re.compile(r"models--(.+?)--(.+)/snapshots/[^/]+/?$")
+
+
+def model_identity(model: str) -> str:
+    """Return the repository ID for a Hugging Face snapshot path, else `model`."""
+    match = _SNAPSHOT_PATH.search(model.replace("\\", "/"))
+    return "/".join(match.groups()) if match else model
 
 
 def runtime_fingerprint(runtime: Mapping[str, object]) -> str:
@@ -67,6 +78,12 @@ class InterpolationRegion:
         a0, a1 = self.prefixes
         return p0 <= prompt <= p1 and a0 <= cached <= a1
 
+    def strictly_contains(self, prompt: int, cached: int) -> bool:
+        """Return whether the coordinate lies inside, away from every edge."""
+        p0, p1 = self.prompts
+        a0, a1 = self.prefixes
+        return p0 < prompt < p1 and a0 < cached < a1
+
     def interpolate(
         self, cells: Mapping[Cell, float], prompt: int, cached: int
     ) -> float:
@@ -100,6 +117,133 @@ def interpolation_regions(cells: set[Cell]) -> tuple[InterpolationRegion, ...]:
 
 
 @dataclass(frozen=True)
+class TriangleRegion:
+    """Three measured cells joined by a plane.
+
+    Rectangles in (prompt, cached) cannot reach prompts whose cached prefix is
+    nearly complete. Triangles over a (computed, cached) grid can, and an affine
+    plane is the same in either coordinate system.
+    """
+
+    corners: tuple[Cell, Cell, Cell]
+
+    def _weights(self, prompt: int, cached: int) -> tuple[float, float, float]:
+        (p0, a0), (p1, a1), (p2, a2) = self.corners
+        area = (p1 - p0) * (a2 - a0) - (p2 - p0) * (a1 - a0)
+        u = ((prompt - p0) * (a2 - a0) - (p2 - p0) * (cached - a0)) / area
+        v = ((p1 - p0) * (cached - a0) - (prompt - p0) * (a1 - a0)) / area
+        return 1 - u - v, u, v
+
+    def contains(self, prompt: int, cached: int) -> bool:
+        """Return whether the coordinate lies inside or on the triangle."""
+        return min(self._weights(prompt, cached)) >= -1e-9
+
+    def strictly_contains(self, prompt: int, cached: int) -> bool:
+        """Return whether the coordinate lies inside, away from every edge."""
+        return min(self._weights(prompt, cached)) > 1e-9
+
+    def interpolate(
+        self, cells: Mapping[Cell, float], prompt: int, cached: int
+    ) -> float:
+        """Interpolate a coordinate already checked to be inside the region."""
+        weights = self._weights(prompt, cached)
+        return max(
+            0.0,
+            math.fsum(
+                w * cells[corner]
+                for w, corner in zip(weights, self.corners, strict=True)
+            ),
+        )
+
+
+def triangle_regions(cells: set[Cell]) -> tuple[TriangleRegion, ...]:
+    """Split a (computed, cached) grid of (prompt, cached) cells into triangles.
+
+    A grid square whose far corner exceeds the context window still contributes
+    the triangle formed by its three measured corners.
+    """
+    computed = sorted({p - a for p, a in cells})
+    cached = sorted({a for _, a in cells})
+    regions = []
+    for n0, n1 in zip(computed, computed[1:], strict=False):
+        for a0, a1 in zip(cached, cached[1:], strict=False):
+            near, right = (n0 + a0, a0), (n1 + a0, a0)
+            up, far = (n0 + a1, a1), (n1 + a1, a1)
+            if {near, right, up} <= cells:
+                regions.append(TriangleRegion((near, right, up)))
+            if {right, up, far} <= cells:
+                regions.append(TriangleRegion((right, up, far)))
+    return tuple(regions)
+
+
+@dataclass(frozen=True)
+class RetrievalPath:
+    """The identity a retrieval measurement is valid for."""
+
+    tier: str
+    transfer_path: str
+    adapter: str
+    layout: str
+    load_class: str
+
+
+@dataclass(frozen=True)
+class RetrievalCosts:
+    """Measured stage costs in ms by logical bytes, interpolated in range only."""
+
+    stages: Mapping[tuple[RetrievalPath, str], tuple[tuple[int, float], ...]]
+
+    def lookup(
+        self, path: RetrievalPath, l2_bytes: int, restore_bytes: int
+    ) -> tuple[float, float] | None:
+        """Return (staging, engine-ready) costs, or None outside coverage."""
+        staging = (
+            self._stage(path, STAGING_SCOPE, l2_bytes) if path.tier != "l1" else 0.0
+        )
+        engine = self._stage(path, ENGINE_SCOPE, restore_bytes)
+        return None if staging is None or engine is None else (staging, engine)
+
+    def _stage(self, path: RetrievalPath, scope: str, size: int) -> float | None:
+        points = self.stages.get((path, scope), ())
+        for (b0, c0), (b1, c1) in zip(points, points[1:], strict=False):
+            if b0 <= size <= b1:
+                return c0 + (c1 - c0) * (size - b0) / (b1 - b0)
+        return None
+
+
+def retrieval_costs(rows: list[dict]) -> RetrievalCosts:
+    """Build cost curves from profile rows. Raises ValueError when malformed."""
+    stages: dict[tuple[RetrievalPath, str], dict[int, float]] = {}
+    for row in rows:
+        path = retrieval_path(row)
+        size, elapsed = row["byte_bucket"], row["elapsed_ms"]
+        if (
+            row["scope"] not in (STAGING_SCOPE, ENGINE_SCOPE)
+            or type(size) is not int
+            or size < 1
+            or not finite_cost(elapsed)
+        ):
+            raise ValueError("invalid retrieval cell")
+        curve = stages.setdefault((path, row["scope"]), {})
+        if size in curve:
+            raise ValueError("duplicate retrieval cell")
+        curve[size] = elapsed
+    return RetrievalCosts(
+        MappingProxyType({k: tuple(sorted(v.items())) for k, v in stages.items()})
+    )
+
+
+def retrieval_path(row: Mapping[str, object]) -> RetrievalPath:
+    """Read the path identity from a row. Raises ValueError when incomplete."""
+    values = [
+        row[k] for k in ("tier", "transfer_path", "adapter", "layout", "load_class")
+    ]
+    if not all(isinstance(value, str) and value for value in values):
+        raise ValueError("invalid retrieval path")
+    return RetrievalPath(*(str(value) for value in values))
+
+
+@dataclass(frozen=True)
 class PrefillLookupResult:
     """A prefill elapsed estimate in milliseconds or a fallback reason."""
 
@@ -118,7 +262,9 @@ class ProfileSnapshot:
     collected_at_utc: datetime
     valid_until_utc: datetime
     _cells: Mapping[Cell, float]
-    _regions: tuple[InterpolationRegion, ...]
+    _regions: tuple[InterpolationRegion | TriangleRegion, ...]
+    model: str
+    retrieval: RetrievalCosts
 
     def prefill(
         self, prompt_tokens: int, cached_prefix_tokens: int
@@ -169,7 +315,7 @@ def load_profile(
         for field in ("profile_id", "run_id"):
             if not isinstance(manifest[field], str) or not manifest[field]:
                 raise ValueError(f"missing {field}")
-        for name in ("raw", "holdout"):
+        for name in {"raw", "holdout", *manifest["inputs"]}:
             artifact = manifest["inputs"][name]
             if (
                 not isinstance(artifact["path"], str)
@@ -226,19 +372,24 @@ def _read_snapshot(
         cells[p, a] = elapsed
     if not cells or not isinstance(data["interpolation"], list):
         raise ValueError("missing prefill cells or interpolation metadata")
-    regions = []
-    candidates = interpolation_regions(set(cells))
+    regions: list[InterpolationRegion | TriangleRegion] = []
+    candidates = {*interpolation_regions(set(cells)), *triangle_regions(set(cells))}
     for row in data["interpolation"]:
-        prompts = tuple(row["prompt_tokens"])
-        prefixes = tuple(row["cached_prefix_tokens"])
-        region = InterpolationRegion(prompts, prefixes)
         p, a = row["holdout"]
+        region: InterpolationRegion | TriangleRegion
+        if "corners" in row:
+            c0, c1, c2 = (tuple(corner) for corner in row["corners"])
+            region = TriangleRegion((c0, c1, c2))
+        else:
+            region = InterpolationRegion(
+                tuple(row["prompt_tokens"]), tuple(row["cached_prefix_tokens"])
+            )
         observed = row["holdout_elapsed_ms"]
         if (
             region not in candidates
             or region in regions
             or not valid_cell(p, a)
-            or not (prompts[0] < p < prompts[1] and prefixes[0] < a < prefixes[1])
+            or not region.strictly_contains(p, a)
             or type(row["holdout_count"]) is not int
             or row["holdout_count"] < 1
             or not finite_cost(observed)
@@ -247,42 +398,54 @@ def _read_snapshot(
         ):
             raise ValueError("invalid interpolation region")
         expected = region.interpolate(cells, p, a)
-        error = abs(expected - observed) / observed if observed else abs(expected)
+        error = holdout_error(expected, observed)
         if error > MAX_HOLDOUT_RELATIVE_ERROR or not math.isclose(
             error, row["relative_error"]
         ):
             raise ValueError("holdout does not validate the region")
         regions.append(region)
-    if not isinstance(data["retrieval"], list) or data["enforce_eligible"] is not False:
-        raise ValueError("invalid phase 2 retrieval status")
-    for row in data["retrieval"]:
-        if (
-            not all(
-                isinstance(row[k], str) and row[k]
-                for k in (
-                    "transfer_path",
-                    "tier",
-                    "adapter",
-                    "layout",
-                    "load_class",
-                    "source",
-                    "scope",
-                )
-            )
-            or type(row["byte_bucket"]) is not int
-            or row["byte_bucket"] < 1
-            or not finite_cost(row["elapsed_ms"])
-            or not finite_cost(row["overlap_ms"])
-        ):
-            raise ValueError("invalid retrieval cell")
     manifest = data["manifest"]
     return ProfileSnapshot(
         profile_id=manifest["profile_id"],
-        enforce_eligible=False,
+        enforce_eligible=data["enforce_eligible"],
         fingerprint=manifest["fingerprint"],
         data_kind=manifest["data_kind"],
         collected_at_utc=collected_at,
         valid_until_utc=valid_until,
         _cells=MappingProxyType(cells),
         _regions=tuple(regions),
+        model=model_identity(manifest["runtime"]["model"]),
+        retrieval=_read_retrieval(data),
     )
+
+
+def _read_retrieval(data: dict) -> RetrievalCosts:
+    """Return validated curves, or empty ones when the profile is prefill-only."""
+    rows, eligible = data["retrieval"], data["enforce_eligible"]
+    if not isinstance(rows, list) or type(eligible) is not bool:
+        raise ValueError("invalid retrieval status")
+    if not eligible:
+        # Rows recorded without engine-ready evidence never drive a decision.
+        return retrieval_costs([])
+    costs = retrieval_costs(rows)
+    validated = set()
+    for row in data["retrieval_holdout"]:
+        path = retrieval_path(row)
+        observed = row["observed_ms"]
+        predicted = costs.lookup(path, row["l2_bytes"], row["restore_bytes"])
+        if (
+            predicted is None
+            or not finite_cost(observed)
+            or holdout_error(sum(predicted), observed) > MAX_HOLDOUT_RELATIVE_ERROR
+        ):
+            raise ValueError("holdout does not validate the retrieval curve")
+        validated.add(path)
+    if not validated or validated != {path for path, _ in costs.stages}:
+        raise ValueError("retrieval path without a holdout")
+    return costs
+
+
+def holdout_error(predicted: float, observed: float) -> float:
+    """Return the relative error, or the absolute one for a zero observation."""
+    error = abs(predicted - observed)
+    return error / observed if observed else error
