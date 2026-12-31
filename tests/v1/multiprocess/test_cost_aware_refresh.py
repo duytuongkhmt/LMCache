@@ -119,7 +119,7 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Harness:
     start = NOW - timedelta(minutes=5)
     (tmp_path / "evidence.sse").write_text("", encoding="utf-8")
     cells = {
-        "raw": ("train", [(16, 0), (528, 512), (528, 0), (1040, 512)]),
+        "raw": ("train", [(1, 0), (513, 512), (513, 0), (1025, 512)]),
         "holdout": ("holdout", [(176, 160), (700, 336)]),
     }
     shared = {
@@ -214,6 +214,24 @@ def test_refresh_requires_the_original_prefill_capture(harness: Harness) -> None
         harness.refresher.start("http://127.0.0.1:8000")
     raw.unlink()
     assert harness.refresher.view()["blockedReason"] == "capture_missing"
+
+
+def test_view_reports_prefill_costs(harness: Harness) -> None:
+    """The view lists measured prefill and what each loaded prefix saves."""
+    view = harness.refresher.view()
+    cells = [(c["promptTokens"], c["cachedTokens"], c["ms"]) for c in view["prefill"]]
+    assert cells == [
+        (1, 0, pytest.approx(5.1)),
+        (513, 0, pytest.approx(56.3)),
+        (513, 512, pytest.approx(5.1)),
+        (1025, 512, pytest.approx(56.3)),
+    ]
+    # Prefill takes 5 + tokens/10 ms here, so 64 tokens save 6.4 ms. A 641-token
+    # prompt with nothing cached lies outside the measured grid.
+    assert [(p["tokens"], p["avoidedPrefillMs"]) for p in view["retrieval"]] == [
+        (64, pytest.approx(6.4)),
+        (640, None),
+    ]
 
 
 def test_view_without_profile() -> None:

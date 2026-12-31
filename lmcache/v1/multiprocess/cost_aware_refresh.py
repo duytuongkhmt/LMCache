@@ -27,6 +27,7 @@ from lmcache.v1.distributed.cost_aware.profile import (
     ENGINE_SCOPE,
     STAGING_SCOPE,
     ProfileLoadResult,
+    load_profile,
     parse_utc,
 )
 
@@ -84,6 +85,48 @@ def _curve(profile: dict) -> list[dict[str, object]]:
             point = points.setdefault(size, {"bytes": size, "tokens": tokens.get(size)})
             point[name] = row["elapsed_ms"]
     return [points[size] for size in sorted(points)]
+
+
+def _add_avoided_prefill(
+    path: Path, profile: dict, points: list[dict[str, object]]
+) -> None:
+    """Add the prefill time that loading each prefix saves, as decisions see it.
+
+    The prompt is one token longer than the prefix, because vLLM always computes
+    the last token. Lengths outside the measured grid get None.
+    """
+    manifest = profile["manifest"]
+    # An expired profile is still worth showing, so read it as of its capture.
+    snapshot = load_profile(
+        path,
+        fingerprint=manifest["fingerprint"],
+        now_utc=parse_utc(manifest["finished_at_utc"]),
+    ).snapshot
+    for point in points:
+        tokens = point["tokens"]
+        point["avoidedPrefillMs"] = None
+        if snapshot is None or not isinstance(tokens, int):
+            continue
+        recompute = snapshot.prefill(tokens + 1, 0).elapsed_ms
+        remainder = snapshot.prefill(tokens + 1, tokens).elapsed_ms
+        if recompute is not None and remainder is not None:
+            point["avoidedPrefillMs"] = recompute - remainder
+
+
+def _prefill_cells(profile: dict) -> list[dict[str, object]]:
+    """List the measured prefill times, uncached prompts first."""
+    rows = sorted(
+        profile["prefill"],
+        key=lambda row: (row["cached_prefix_tokens"], row["prompt_tokens"]),
+    )
+    return [
+        {
+            "promptTokens": row["prompt_tokens"],
+            "cachedTokens": row["cached_prefix_tokens"],
+            "ms": row["elapsed_ms"],
+        }
+        for row in rows
+    ]
 
 
 def _measured_at(profile: dict) -> str | None:
@@ -161,6 +204,7 @@ class ProfileRefresher:
             "blockedReason": blocked,
             "refresh": job,
             "status": "missing_signal",
+            "prefill": [],
             "retrieval": [],
             "previousRetrieval": [],
         }
@@ -176,6 +220,8 @@ class ProfileRefresher:
         try:
             profile = _load(self._path)
             manifest = profile["manifest"]
+            curve = _curve(profile)
+            _add_avoided_prefill(self._path, profile, curve)
             result |= {
                 "profileId": manifest["profile_id"],
                 "model": manifest["runtime"]["model"],
@@ -184,7 +230,8 @@ class ProfileRefresher:
                 "prefillMeasuredAt": manifest["finished_at_utc"],
                 "retrievalMeasuredAt": _measured_at(profile),
                 "maxPromptTokens": max(r["prompt_tokens"] for r in profile["prefill"]),
-                "retrieval": _curve(profile),
+                "prefill": _prefill_cells(profile),
+                "retrieval": curve,
             }
             previous = self._path.with_name(PREVIOUS_NAME)
             if previous.is_file():
