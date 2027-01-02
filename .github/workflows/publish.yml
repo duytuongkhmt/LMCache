@@ -246,19 +246,19 @@ jobs:
                 egress-policy: audit
 
             - name: Fetch release artifacts
-              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-artifacts
                   path: dist
 
             - name: Fetch arm64 release artifacts
-              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-artifacts-arm64
                   path: dist
 
             - name: Fetch Apple Silicon CPU release artifact
-              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-cpu-artifacts-macos-arm64
                   path: dist
@@ -292,7 +292,7 @@ jobs:
                 egress-policy: audit
 
             - name: Fetch CLI release artifacts
-              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-cli-artifacts
                   path: dist
@@ -326,13 +326,13 @@ jobs:
                 egress-policy: audit
 
             - name: Fetch client release artifacts
-              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-client-artifacts
                   path: dist
 
             - name: Fetch arm64 client release artifacts
-              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-client-artifacts-arm64
                   path: dist
@@ -373,19 +373,19 @@ jobs:
                   egress-policy: audit
 
             - name: Fetch release artifacts
-              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-artifacts
                   path: dist
 
             - name: Fetch arm64 release artifacts
-              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-artifacts-arm64
                   path: dist
 
             - name: Fetch Apple Silicon CPU release artifact
-              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-cpu-artifacts-macos-arm64
                   path: dist
@@ -423,7 +423,7 @@ jobs:
                   egress-policy: audit
 
             - name: Fetch CLI release artifacts
-              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-cli-artifacts
                   path: dist
@@ -460,13 +460,13 @@ jobs:
                   egress-policy: audit
 
             - name: Fetch client release artifacts
-              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-client-artifacts
                   path: dist
 
             - name: Fetch arm64 client release artifacts
-              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-client-artifacts-arm64
                   path: dist
@@ -507,7 +507,7 @@ jobs:
                   egress-policy: audit
 
             - name: Fetch raw-block release artifacts
-              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   pattern: release-raw-block-artifacts-*
                   merge-multiple: true
@@ -548,7 +548,7 @@ jobs:
                   egress-policy: audit
 
             - name: Fetch NIXL connector release artifacts
-              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   pattern: release-nixl-artifacts-*
                   merge-multiple: true
@@ -591,7 +591,7 @@ jobs:
                   egress-policy: audit
 
             - name: Fetch ROCm release artifacts
-              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-rocm-artifacts
                   path: dist
@@ -640,7 +640,7 @@ jobs:
                   egress-policy: audit
 
             - name: Fetch XPU release artifacts
-              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-xpu-artifacts
                   path: dist
@@ -690,7 +690,7 @@ jobs:
                   egress-policy: audit
 
             - name: Fetch MUSA release artifacts
-              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-musa-artifacts
                   path: dist
@@ -740,7 +740,7 @@ jobs:
                   egress-policy: audit
 
             - name: Fetch RBLN release artifacts
-              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-rbln-artifacts
                   path: dist
@@ -789,7 +789,7 @@ jobs:
                   egress-policy: audit
 
             - name: Fetch ROCm torch 2.10 release artifacts
-              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: release-rocm-torch210-artifacts
                   path: dist
